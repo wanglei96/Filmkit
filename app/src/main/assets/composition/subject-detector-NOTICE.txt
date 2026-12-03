@@ -1,0 +1,31 @@
+FilmKit CompositionSubjectDetector attribution
+
+MediaPipe
+Copyright 2020-2023 The MediaPipe Authors.
+Apache License, Version 2.0
+Source revision 878e3e0e706bed2eb44821141fda8da65b871b89
+https://github.com/google-ai-edge/mediapipe/tree/878e3e0e706bed2eb44821141fda8da65b871b89
+Full source license is included in subject-detector-LICENSE.txt.
+FilmKit ports the CPU image conversion, metadata interpretation, SSD box decoding
+and default class-agnostic IoU NMS into Kotlin using TFLite Interpreter.
+
+Google AutoML / EfficientDet
+Copyright 2020 Google Research.  All rights reserved.
+https://github.com/google/automl
+The retained upstream source license is in subject-detector-AutoML-LICENSE.txt.
+
+OpenCV
+The CPU interpolation implementation follows OpenCV 4.10 imgwarp.cpp.
+https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/imgwarp.cpp
+The composition asset directory includes OpenCV-Apache-2.0.txt and
+OpenCV-resize-LICENSE.txt with OpenCV license and attribution notices.
+
+Model identity and license evidence
+Official MediaPipe EfficientDet Lite0 FP32 version 1
+SHA-256 40338edf5ec70d43e318b0a716a84d4564cd1802759a7a07170c7e43796dbf58
+https://storage.googleapis.com/mediapipe-models/object_detector/efficientdet_lite0/float32/1/efficientdet_lite0.tflite
+The exact model's embedded ModelMetadata.license is empty. The retained GCS
+object metadata has no license field. A direct primary-source standalone
+license grant covering these exact weights remains unconfirmed in the retained
+evidence. The code licenses above cover their respective source distributions.
+The model source, hash and license evidence status are in subject-detector.json.

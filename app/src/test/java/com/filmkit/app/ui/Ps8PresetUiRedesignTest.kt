@@ -119,7 +119,7 @@ class Ps8PresetUiRedesignTest {
         )
         assertTrue("卡片双向能力：点 = 套用 / 长按 = 详情", panel.contains("onTap = onApply, onLongTap = onDetail"))
         assertTrue("卡片上的「⋯」= 既有操作菜单", panel.contains(".pressScale(pressedScale = 0.94f, onTap = onMenu)"))
-        assertFalse("预设面板里不许再有纵向 LazyColumn（横向条取代了它）", panel.contains("LazyColumn("))
+        assertFalse("拍照预设条保持横向；独立的排序弹窗可纵向滚动", strip.contains("LazyColumn("))
     }
 
     // ── ② 一级页精简：一行副标题（可选）────────────────────────────────────────

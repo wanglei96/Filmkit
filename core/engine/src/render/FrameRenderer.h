@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "../film/FilmParams.h"
+#include "../film/digital/Profile.h"
 #include "../film/SigmoidParams.h"
 #include "../film/spektrafilm/Profile.h"
 #include "OutputBitDepth.h"  // 交付位深单一真源（8bit JPEG / 10bit HEIF，卡 H2）
@@ -115,6 +116,15 @@ class FrameRenderer {
   void setSpektrafilmProfile(std::shared_ptr<const spektrafilm::NegativeRenderParams> profile) {
     spektrafilm_profile_ = std::move(profile);
   }
+  void setDigitalProfile(std::shared_ptr<const digital::RenderParams> profile) {
+    digital_profile_ = std::move(profile);
+  }
+  bool drawSpectralViewfinder(const void* raw, int w, int h, int stride, int cfa,
+                              const float* black, int white, const float* neutral,
+                              const float* ccm, const float* lsc, int lsc_cols, int lsc_rows,
+                              const FilmParams& film, int dst_w, int dst_h, int rotation,
+                              float zoom, bool mirror, std::vector<uint8_t>* readback = nullptr);
+
   FrameRenderer() = default;
   ~FrameRenderer();
 
@@ -368,7 +378,29 @@ class FrameRenderer {
   int highlightClipBlocks() const { return hr_blocks_; }
 
  private:
+  std::shared_ptr<const digital::RenderParams> digital_profile_;
+  std::shared_ptr<const digital::Profile> digital_viewfinder_profile_;
+  GLuint m9_reconstruct_program_ = 0, m9_sharp_texture_ = 0;
+  bool rcd_m9_precision_ = false, amaze_m9_precision_ = false;
+  bool passM9Reconstruct(int w, int h, int cfa, int white, const float black[4],
+                         int dst_w, int dst_h, int rot, GLuint green, GLuint target,
+                         bool source_order);
+  GLuint digital_viewfinder_program_ = 0, digital_viewfinder_lut_ = 0;
+  GLuint digital_viewfinder_curve_ = 0;
+  GLuint digital_viewfinder_color_ = 0, digital_viewfinder_fbo_ = 0;
+  int digital_viewfinder_w_ = 0, digital_viewfinder_h_ = 0;
+  bool prepareDigitalViewfinderLut();
+  bool finishDigitalViewfinder(int width, int height, const FilmParams& film);
+  bool applyDigitalStyle(std::span<digital::Triplet> image, int width, int height,
+                         const FilmParams& film, float out_max, bool reference = false);
   std::shared_ptr<const spektrafilm::NegativeRenderParams> spektrafilm_profile_;
+  std::shared_ptr<const spektrafilm::NegativeRenderParams> viewfinder_recipe_;
+  GLuint viewfinder_program_ = 0, viewfinder_lut_ = 0, viewfinder_raw_ = 0;
+  GLuint viewfinder_color_ = 0, viewfinder_fbo_ = 0;
+  int viewfinder_raw_w_ = 0, viewfinder_raw_h_ = 0;
+  int viewfinder_w_ = 0, viewfinder_h_ = 0;
+  bool prepareViewfinderLut();
+  bool viewfinder_active_ = false;
   bool ensureTargets(int w, int h);
   bool ensurePreviewTargets(int w, int h);
   void releasePreviewSpare();
@@ -554,7 +586,7 @@ class FrameRenderer {
   void finishStillChain(const ChainCtx& c,
                         std::chrono::steady_clock::time_point t0,
                         std::vector<uint8_t>* out_rgba);
-  bool renderSpektrafilm(const ChainCtx& c, GLuint source,
+  bool renderProfiledRaw(const ChainCtx& c, GLuint source,
                         std::vector<uint8_t>* out_rgba);
   // AMaZE 档（v0.10.172）：CPU 跑 AMaZE（src/render/AmazeDemosaic.cpp，多线程
   // tile 并行）→ LSC → 上传 tex_amaze_（源几何）。返回 false = 失败（调用方
@@ -641,9 +673,14 @@ class FrameRenderer {
                         float* kr, float* kb, float* raw_kr, float* raw_kb);
   // M3-2 降噪：P0 RAW 域同色 bilateral（输出线性 mosaic）；P4 色度平滑。
   // C 专项起值域 σ 由 (A,B) 模型逐像素给出（nc，强度已折入系数）。
+  int m9NativeFlags() const {
+    return digital_profile_ && digital_profile_->profile->firmware ? digital_profile_->options.m9Flags : 0;
+  }
+  void setM9BalanceUniforms(GLuint program, const float black[4], int white,
+                            const float gains[3], bool active) const;
   void passRawDenoise(int w, int h, int cfa, const float black_phase[4],
                       float white_level, const float gains[3],
-                      const NoiseCoef& nc);
+                      const NoiseCoef& nc, bool m9_apply = true);
   // 档 A（v0.10.165）伪彩感知色度降噪：moire = FilmParams[48]（0 = 关）。>0 时
   // shader 用逐像素伪彩强度放大 σc，并在 pass 内做一次强度图统计读回（诊断字段）。
   // v0.10.174：cg_k/cg_scope = 强边缘色度门（FilmParams[51]/[52]），**逐像素门 +
@@ -922,8 +959,17 @@ class FrameRenderer {
   // E2-12：w/h = **输出**尺寸（裁剪后）；crop_uv/crop_rot 见 submitDisplay 注释
   // （nullptr = 全幅 + rot=0 ⇒ 与改动前逐位一致）。
   void passStyle(int w, int h, const float crop_uv[4], int crop_rot,
-                 const FilmParams& p);
+                 const FilmParams& p, GLuint source = 0, GLuint target = 0,
+                 int source_w = 0, int source_h = 0, float out_max = 255.0f);
   void passFill(int dst_w, int dst_h);
+  void beginGrain(int w, int h);
+  GLuint prog_grain_particles_ = 0, prog_grain_blend_ = 0;
+  void finishGrain(int w, int h, const FilmParams& p, float out_max, float zebra);
+  GLuint tex_grain_input_ = 0, fbo_grain_input_ = 0;
+  int grain_width_ = 0, grain_height_ = 0;
+  GLint grain_target_ = 0;
+  GLuint tex_grain_density_ = 0, fbo_grain_density_ = 0;
+
 
   static void makeTex(GLuint* tex, GLuint* fbo, GLenum internal, int w, int h);
   // internal —— 目标附件的**内部格式**（不再是 bool half_float 二态）：读回口径由
@@ -1979,7 +2025,7 @@ class FrameRenderer {
           lut_strength = -1, lut_dmin = -1, lut_dinv = -1, lut_size = -1,
           // E4-2 暗角（vignette）：与 u_style_ 同名同义 —— 两条链路共用一段
           // 逐字相同的 shader 逻辑（ADR-9）
-          vig_scale = -1, vig_dscale = -1, vig_fscale = -1, vig_brightness = -1,
+          vig_scale = -1, vig_dscale = -1, vig_fscale = -1, vig_falloff = -1, vig_brightness = -1,
           // U-4 清晰度 + 影调分区 + 褪色（display 域，OETF 之后）：与 u_style_ 同名同义
           // —— 两条链路共用一段**逐字相同**的 shader 数学（照抄 kFsStyle 的 ④/①/② 段）。
           // 唯一的域差异 = 清晰度 tap 要在本 shader 内过 highlightRolloff + srgbEncode
@@ -2003,7 +2049,7 @@ class FrameRenderer {
   } u_out_;
   // kFsStyle（E1-3 编辑器通路）
   struct {
-    GLint tex = -1, lut = -1,
+    GLint tex = -1, lut = -1, out_max = -1,
           // E4-3 颗粒（granularity）：见 u_out_。**旧的 uSeed 已删除** —— 全仓核对
           // 确认它只服务颗粒（dither 走 dhash，不读 uSeed），故由 uGrainSeed 取代，
           // 不存在"改名后 dither 跟着变"的连带影响。
@@ -2012,7 +2058,7 @@ class FrameRenderer {
           lut_on = -1, lut_strength = -1, lut_dmin = -1, lut_dinv = -1,
           lut_size = -1,
           // E4-2 暗角（vignette）：见 u_out_
-          vig_scale = -1, vig_dscale = -1, vig_fscale = -1, vig_brightness = -1,
+          vig_scale = -1, vig_dscale = -1, vig_fscale = -1, vig_falloff = -1, vig_brightness = -1,
           // E2-2 基础调整（ADR §5.6）：ev/wb = 线性域往返段；contrast/sat/
           // clarity = 显示域段。门控 *_on 由 CPU 侧算（默认恒等 ⇒ 整段跳过）。
           ev = -1, wb_gain = -1, exp_wb_on = -1, contrast = -1, contrast_on = -1,

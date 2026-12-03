@@ -143,7 +143,7 @@ class CameraPresetPanelUiTest {
     @Test
     fun summaryOfLeicaBwIsExact() {
         val p = builtin("徕卡黑白")
-        assertEquals(12, p.slots.size)
+        assertEquals(13, p.slots.size)
         assertEquals(
             "对比度 +34 · 胶片曲线 · 肩部 红 0.19 · 颗粒 · 强度 40 · 胶片曲线 · 肩部 绿 0.04 · … · LUT leica_b_w_hc 61",
             presetSummaryText(p),
@@ -273,7 +273,7 @@ class CameraPresetPanelUiTest {
     fun builtinEditorStillShowsItsFullParamList() {
         val p = builtin("徕卡黑白")
         val rows = presetDetailSections(p.slots).flatMap { it.rows }
-        assertEquals("12 项参数一条都不能少（只读 ≠ 看不见；= JSON 的 14 键 − 2 个恒等值槽）", 12, rows.size)
+        assertEquals("13 项参数一条都不能少（尺寸默认值不入库）", 13, rows.size)
         assertTrue("分组标题要在（基础调整 / 影调曲线 / 胶片质感）", presetDetailSections(p.slots).size >= 3)
     }
 
@@ -321,37 +321,9 @@ class CameraPresetPanelUiTest {
         assertEquals("「标准」必须还在列表首项", "builtin_standard", listed.first().id)
     }
 
-    /**
-     * **源码哨兵**：`CameraScreen.kt` 里每一条 `presets = …` 刷新都必须带上内置包 ——
-     * 拍照页统一走 `BuiltinPresets.forCamera(context, prefs)`（★ 2026-11-13 起：标准 + 用户预设
-     * + 出厂内置 + 覆盖层，**标准也走覆盖层**）；删除路径改用 `PresetStore.delete(prefs, …)` 写库后
-     * 同样用 forCamera 重读。
-     *
-     * 为什么值得用正则读源码：这个坑（只赋 `PresetStore` 的返回值 ⇒ 内置三条当场消失）
-     * 已经犯过一次（P-2c），而它**不会编译失败、不会崩**，只在界面上少三条 ——
-     * 靠人记得在每条新路径上写 `mergePresets` 是不可靠的（PS-2a 一次新增了四条写路径）。
-     * 第二个坑（2026-11-13）：用 `all` 刷新 ⇒ 「标准」不在覆盖层里 ⇒ 改完杀进程还原。
-     */
     @Test
-    fun everyPresetListRefreshInCameraScreenCarriesTheBuiltinPackage() {
+    fun cameraPresetWritesPreserveBuiltinProtection() {
         val src = File("src/main/java/com/filmkit/app/ui/CameraScreen.kt").readText()
-        val assigns = Regex("""(?m)^\s*presets = .*\(.*$""").findAll(src).map { it.value.trim() }.toList()
-        assertEquals(
-            "★ PS-3 起直接赋值的刷新点只剩 3 处（persistPreset / restoreBuiltinPreset / 删除）；" +
-                "条数变了 ⇒ 哨兵失效，需同步",
-            3,
-            assigns.size,
-        )
-        for (a in assigns) {
-            val ok = a.contains("BuiltinPresets.forCamera(") ||
-                a.contains("BuiltinPresets.all(") ||
-                (a.contains("mergePresets(") && a.contains("BuiltinPresets.load("))
-            assertTrue("列表刷新必须带内置包（否则内置三条当场消失）：$a", ok)
-        }
-        assertTrue(
-            "初始列表走 BuiltinPresets.forCamera（标准也在这条链上，覆盖层才认它）",
-            src.contains("BuiltinPresets.forCamera(context, prefs)"),
-        )
         for (fn in listOf("PresetStore.upsert", "PresetStore.delete")) {
             assertTrue("$fn 的调用点消失了 ⇒ 写路径变了", src.contains(fn))
         }

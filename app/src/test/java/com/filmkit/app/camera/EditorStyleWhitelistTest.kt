@@ -37,10 +37,12 @@ class EditorStyleWhitelistTest {
     /** 引擎实际读取：passStyle 函数体里的 `p.<字段>` 引用 */
     private fun engineReads(): Set<String> {
         val src = File("../core/engine/src/render/FrameRenderer.cpp").readText()
-        val body = Regex("void FrameRenderer::passStyle\\(.*?\\n\\}", RegexOption.DOT_MATCHES_ALL)
-            .find(src)?.value
-            ?: error("FrameRenderer.cpp 里找不到 passStyle 函数体")
-        return Regex("\\bp\\.(\\w+)").findAll(body).map { it.groupValues[1] }.toSet()
+        return listOf("void FrameRenderer::passStyle", "void FrameRenderer::finishGrain", "static void bindVignette")
+            .flatMap { function ->
+                val body = Regex("${Regex.escape(function)}\\(.*?\\n\\}", RegexOption.DOT_MATCHES_ALL)
+                    .find(src)?.value ?: error("FrameRenderer.cpp 里找不到 $function")
+                Regex("\\bp\\.(\\w+)").findAll(body).map { it.groupValues[1] }.toList()
+            }.toSet()
     }
 
     /** KDoc 清单：文件头到 `internal class EditorEngineSession` 之间的 `[槽位] 字段名` */

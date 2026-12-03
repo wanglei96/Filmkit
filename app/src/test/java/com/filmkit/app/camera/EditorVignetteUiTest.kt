@@ -83,8 +83,8 @@ class EditorVignetteUiTest {
 
         // 暗角三条落在**基线**读数 0% / 80% / 50%（darktable 默认），不是快照的 36 / 120 / 30
         assertEquals(0, (vigStrengthUi(p[66]) * 100f).roundToInt())
-        assertEquals(80, (vigRadiusUi(p[67]) * 100f).roundToInt())
-        assertEquals(50, (vigFeatherUi(p[68]) * 100f).roundToInt())
+        assertEquals(0, (vigRadiusUi(p[67]) * 100f).roundToInt())
+        assertEquals(130, (vigFeatherUi(p[68]) * 100f).roundToInt())
         // ★ [34] 强制 0：打开编辑器看到的 = 原片本身（不再把烘焙过的 LUT 又叠一遍）
         assertEquals(0.0, p[34], 0.0)
         // 快照数组本身没被改动（它只用于展示 / 一键套用），契约长度不变
@@ -98,8 +98,8 @@ class EditorVignetteUiTest {
         assertEquals(CameraPresets.COUNT, p.size)
         // 无快照 = 标准基线：暗角 0 / 80 / 50（ADR-4 的回退口径）
         assertEquals(0, (vigStrengthUi(p[66]) * 100f).roundToInt())
-        assertEquals(80, (vigRadiusUi(p[67]) * 100f).roundToInt())
-        assertEquals(50, (vigFeatherUi(p[68]) * 100f).roundToInt())
+        assertEquals(0, (vigRadiusUi(p[67]) * 100f).roundToInt())
+        assertEquals(130, (vigFeatherUi(p[68]) * 100f).roundToInt())
         assertEquals(0.0, p[34], 0.0)
         // ★ E2-21：打开基线**逐槽** = CameraPresets.standard()，**只有 [34] 例外**（强制 0 ——
         // standard 的默认 1.0 = LUT 全量混合，而编辑器打开时引擎里已经上传了快照那张 LUT 的

@@ -241,7 +241,7 @@ object StillRenderClient {
         hdrEv: FloatArray? = null,
         hdrGainArr: FloatArray? = null,
         hdrHighIdx: Int = -1,
-        spectral: SpektrafilmCapture? = null,
+        spectral: CameraRenderCapture? = null,
         onDone: (ByteArray?, Int, Int) -> Unit,
     ) {
         val h = handler
@@ -263,7 +263,7 @@ object StillRenderClient {
                     width, height,
                     meta.cfa, meta.blackPhase, meta.whiteLevel,
                     meta.neutral[0], meta.neutral[1], meta.neutral[2],
-                    meta.ccm, meta.lsc, meta.lscCols, meta.lscRows,
+                    spectral?.inputColorMatrix(meta.ccm) ?: meta.ccm, meta.lsc, meta.lscCols, meta.lscRows,
                     rotation, demosaic, noiseStrength, meta.noiseModel,
                     meta.noiseSigma, refNoiseScale, useDft, alignL1, alignAb, p0Sub,
                     nnDn, shortRatio = shortRatio, shortSat = shortSat,
@@ -284,7 +284,7 @@ object StillRenderClient {
                             width, height,
                             meta.cfa, meta.blackPhase, meta.whiteLevel,
                             meta.neutral[0], meta.neutral[1], meta.neutral[2],
-                            meta.ccm, meta.lsc, meta.lscCols, meta.lscRows,
+                            spectral?.inputColorMatrix(meta.ccm) ?: meta.ccm, meta.lsc, meta.lscCols, meta.lscRows,
                             rotation, demosaic, noiseStrength, meta.noiseModel,
                             meta.noiseSigma, refNoiseScale, useDft, alignL1, alignAb,
                             p0Sub, nnDn, shortRatio = shortRatio,
@@ -335,7 +335,7 @@ object StillRenderClient {
         meta: RenderClient.RawFrameMeta, rotation: Int, film: DoubleArray,
         demosaic: Int, noiseStrength: Float, nnDn: Boolean,
         tenBit: Boolean = false,
-        spectral: SpektrafilmCapture? = null,
+        spectral: CameraRenderCapture? = null,
         onDone: (ByteArray?, Int, Int) -> Unit,
     ) {
         val h = handler
@@ -355,7 +355,7 @@ object StillRenderClient {
                     buf, width, height, rowStridePx,
                     meta.cfa, meta.blackPhase, meta.whiteLevel,
                     meta.neutral[0], meta.neutral[1], meta.neutral[2],
-                    meta.ccm, meta.lsc, meta.lscCols, meta.lscRows,
+                    spectral?.inputColorMatrix(meta.ccm) ?: meta.ccm, meta.lsc, meta.lscCols, meta.lscRows,
                     rotation, demosaic, noiseStrength, meta.noiseModel,
                     meta.noiseSigma, nnDn, film, useStill = true, tenBit = tenBit,
                     spectralProfile = spectral?.profile, spectralResponse = spectral?.response,
@@ -370,7 +370,7 @@ object StillRenderClient {
                             buf, width, height, rowStridePx,
                             meta.cfa, meta.blackPhase, meta.whiteLevel,
                             meta.neutral[0], meta.neutral[1], meta.neutral[2],
-                            meta.ccm, meta.lsc, meta.lscCols, meta.lscRows,
+                            spectral?.inputColorMatrix(meta.ccm) ?: meta.ccm, meta.lsc, meta.lscCols, meta.lscRows,
                             rotation, demosaic, noiseStrength, meta.noiseModel,
                             meta.noiseSigma, nnDn, film, useStill = true, tenBit = tenBit,
                             spectralProfile = spectral?.profile, spectralResponse = spectral?.response,

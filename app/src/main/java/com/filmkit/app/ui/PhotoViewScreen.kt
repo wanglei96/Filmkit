@@ -97,10 +97,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.exifinterface.media.ExifInterface
 import com.filmkit.app.EngineBridge
-import com.filmkit.app.camera.BuiltinPresets
+import com.filmkit.app.camera.GalleryPresetList
 import com.filmkit.app.camera.EditorPreset
-import com.filmkit.app.camera.PresetScene
-import com.filmkit.app.camera.presetScopeNotice
 import com.filmkit.app.kv
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -487,11 +485,10 @@ internal fun <B> visibleBitmapFor(
  *
  * ★ **P-3**（用户 2026-10-11 拍板）：底栏「胶片」由**置灰留位**改为**可点** —— 弹出
  * [FilmPresetSheet]（自绘底部面板，与拍照界面 `LutSheet` 同一套视觉语言），列出
- * `BuiltinPresets.all` 的全部预设 = **用户预设 + 内置三条**（**三处入口同一套数据**，ADR-7
- * 裁决；P-2c 起统一走这一个入口）。选一条 ⇒
+ * 共享预设库会同步拍照页的名称和顺序。选择可套用的预设 ⇒
  * `onEditWithPreset(uri, presetId)` ⇒ 路由层带着该 id 进编辑器，编辑器在基线就绪后套用一次
  * ⇒ **直接看到成片效果**（不做"保存副本"：用户拍板的是"进编辑器"）。
- * 列表为空时给一句实话（"还没有预设 · 在编辑器里保存"），**不留点不动的按钮**（ADR-12）。
+ * 列表为空时给一句实话（"还没有预设 · 在拍照界面管理"），**不留点不动的按钮**（ADR-12）。
  *
  * 面板与 E2-20 两个手势的归属（本卡最容易出事故的地方）：面板打开时
  * ① Pager 的 `userScrollEnabled` 关掉、② 缩放/平移的手势层在 [awaitEachGesture] 里直接返回
@@ -644,7 +641,7 @@ fun PhotoViewScreen(
     // 两次才关，用户 2026-10-03 实测，见 SettingsScreen 的 SettingsDrawer）；`presets` = 打开
     // 面板时从 prefs 读一次的镜像（与 EditorScreen.togglePresets 同一节奏、同一数据源）。
     var showFilmPanel by remember { mutableStateOf(false) }
-    var presets by remember { mutableStateOf<List<EditorPreset>>(emptyList()) }
+    val presetLibrary = rememberGalleryPresets(prefs)
     // 收藏的唯一数据源是这份 state；prefs 只负责持久化（见 KDoc 的"没有统一收藏 API"）
     var favorites by remember {
         mutableStateOf(favoritesFrom(prefs.getString(FAVORITES_KEY, null)))
@@ -1284,13 +1281,7 @@ fun PhotoViewScreen(
         ) {
             val enabled = currentUri != null
             BottomAction(Icons.Filled.Edit, "编辑", enabled) { currentUri?.let(onEdit) }
-            // 胶片（★ P-3 已开工）：打开预设面板 —— 打开时读一次（与编辑器「预设」面板同一
-            // 数据源，ADR-7 裁决：三处入口一套数据）。★ P-2c：走 `BuiltinPresets.all`，
-            // 内置三条与用户预设一起列出（直接用 PresetStore.load 会让内置包在界面上消失）。
-            BottomAction(Icons.Filled.PhotoFilter, "胶片", enabled) {
-                presets = BuiltinPresets.all(context, prefs)
-                showFilmPanel = true
-            }
+            BottomAction(Icons.Filled.PhotoFilter, "胶片", enabled) { showFilmPanel = true }
             BottomAction(Icons.Filled.Share, "分享", enabled) {
                 currentUri?.let { sharePhoto(context, it)?.let { msg -> status = msg } }
             }
@@ -1400,7 +1391,7 @@ fun PhotoViewScreen(
     //（rememberSaveable 可存），编辑器自己按 id 取 —— 跨进程重建也不会带一份过期副本。
     if (showFilmPanel) {
         FilmPresetSheet(
-            presets = presets,
+            library = presetLibrary,
             onPick = { p ->
                 showFilmPanel = false
                 currentUri?.let { onEditWithPreset(it, p.id) }
@@ -1550,8 +1541,7 @@ private fun rememberNeighborPreview(
 ): Bitmap? = remember(uri, version) { cache.get(uri) }
 
 /**
- * ★ P-3「胶片」预设选择面板（查看页底栏第二项）。列出 `BuiltinPresets.all` 的全部预设
- *（用户预设 + 内置三条），点一条 ⇒ [onPick]
+ * 「胶片」预设选择面板。按共享顺序列出内置和自建预设，点可套用项 ⇒ [onPick]
  * ⇒ 路由层带着这条预设的 id 进编辑器（**直接看效果**，不是保存副本 —— 用户 2026-10-11 拍板）。
  *
  * 形态与拍照界面 `LutSheet` 同一套视觉语言：`FilmTheme.Panel` 圆角面板贴底 + 标题 + 列表
@@ -1570,7 +1560,7 @@ private fun rememberNeighborPreview(
  */
 @Composable
 private fun FilmPresetSheet(
-    presets: List<EditorPreset>,
+    library: GalleryPresetList,
     onPick: (EditorPreset) -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -1615,9 +1605,9 @@ private fun FilmPresetSheet(
                         .padding(6.dp),
                 )
             }
-            if (presets.isEmpty()) {
+            if (library.presets.isEmpty()) {
                 Text(
-                    "还没有预设 · 在编辑器里保存",
+                    "还没有预设 · 在拍照界面管理",
                     color = FilmTheme.CreamDim,
                     fontSize = 13.sp,
                     modifier = Modifier.padding(vertical = 18.dp),
@@ -1629,32 +1619,27 @@ private fun FilmPresetSheet(
                         .heightIn(max = 320.dp)
                         .verticalScroll(rememberScrollState()),
                 ) {
-                    presets.forEach { p -> FilmPresetRow(p) { onPick(p) } }
+                    library.presets.forEach { p ->
+                        FilmPresetRow(p, library.canApply(p), library.notice(p)) { onPick(p) }
+                    }
                 }
             }
         }
     }
 }
 
-/**
- * 面板里的一行：名称（主）+ 分组（次，空分组不占行）+ **字段作用域提示**（P-5，可选第三行）；
- * 点整行进编辑器。
- *
- * 提示只在"这条预设里有参数在编辑器链路不生效"时出现（[presetScopeNotice] 返回 null 就
- * 不占行）—— 本页选预设 = 直接进编辑器，用户看到的第一眼就是编辑器的效果，先在列表里
- * 说清楚"这条有 1 项在这里不会生效"，比让他进编辑器后怀疑是 bug 强。
- */
+/** 名称、分组和相册的适用范围。 */
 @Composable
-private fun FilmPresetRow(p: EditorPreset, onPick: () -> Unit) {
+private fun FilmPresetRow(p: EditorPreset, enabled: Boolean, notice: String?, onPick: () -> Unit) {
     Column(
         Modifier
             .fillMaxWidth()
-            .clickable(onClick = onPick)
+            .clickable(enabled = enabled, onClick = onPick)
             .padding(vertical = 10.dp),
     ) {
         Text(
             p.name,
-            color = FilmTheme.Cream,
+            color = if (enabled) FilmTheme.Cream else FilmTheme.CreamDim,
             fontSize = 15.sp,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
@@ -1668,14 +1653,7 @@ private fun FilmPresetRow(p: EditorPreset, onPick: () -> Unit) {
                 overflow = TextOverflow.Ellipsis,
             )
         }
-        // ★ P-5 字段作用域：本页选一条预设 = **直接进编辑器**（场景 = 编辑器链路 `passStyle`）
-        // ⇒ 含 [5..10] 肩部/趾部（胶片曲线）/ [37][38] 黑白点 的预设在这里套用**没有视觉效果**
-        //（编辑器链路 `kFsStyle` 里没有 filmic，等 U-2）。
-        // ⚠ ★ **U-1（2026-10-11）已接线 `[23][24]` 分离色调 + `[25]` 单色** ⇒ 它们两侧都生效、
-        // 不再出现在这里的提示里，内置三条也不再命中（本注释此前把这三槽与 `[5..10]` 并列，
-        // 已按接线后的实际行为更正；**判据的唯一维护点 = `PresetScope.kt`**，本文件不复述清单）。
-        // 全部生效 ⇒ null ⇒ 不显示任何东西（不挂"全部生效"这种每条都有的噪音）。
-        presetScopeNotice(p, PresetScene.EDITOR)?.let { notice ->
+        if (notice != null) {
             Text(
                 notice,
                 color = FilmTheme.CreamDim,

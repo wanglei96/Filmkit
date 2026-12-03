@@ -57,6 +57,7 @@ public:
     }
 
     bool empty() const { return bytes_.empty(); }
+    std::size_t remaining() const { return bytes_.size(); }
 
 private:
     std::span<const std::byte> bytes_;
@@ -81,7 +82,7 @@ std::shared_ptr<const NegativeRenderParams> loadNegativeProfile(
         std::array<std::uint32_t, 9> header;
         in.read(header);
         const auto [magic, version, width, height, side, filmKnots, paperKnots, modelLayers, oracle] = header;
-        if (magic != 0x534b4231 || (version != 2 && version != 3) || width || height || oracle ||
+        if (magic != 0x534b4231 || version < 2 || version > 5 || width || height || oracle ||
             side < 2 || side > 1024 || filmKnots < 2 || filmKnots > 4096 ||
             paperKnots < 2 || paperKnots > 4096 || !modelLayers || modelLayers > 32)
             throw std::runtime_error("unsupported profile header");
@@ -90,7 +91,7 @@ std::shared_ptr<const NegativeRenderParams> loadNegativeProfile(
         std::array<Triplet, 3> matrix;
         in.read(h); in.read(f); in.read(matrix);
         std::vector<Triplet> response(std::size_t(side) * side);
-        if (version == 3) {
+        if (version >= 3) {
             if (responseBytes.size() != response.size() * sizeof(Triplet))
                 throw std::runtime_error("mismatched film response table");
             Reader shared(responseBytes);
@@ -123,10 +124,30 @@ std::shared_ptr<const NegativeRenderParams> loadNegativeProfile(
         }
         std::array<std::uint32_t, 3> mode{};
         Triplet midgrayRaw{};
-        if (version == 3) { in.read(mode); in.read(midgrayRaw); }
+        if (version >= 3) { in.read(mode); in.read(midgrayRaw); }
         if (std::any_of(mode.begin(), mode.end(), [](auto v) { return v > 1; }) ||
             (mode[0] && !mode[1]) || (mode[1] && (flags[0] || flags[1] || flags[2])))
             throw std::runtime_error("unsupported scan configuration");
+        std::optional<ScanLook> scanLook;
+        if (version >= 4) {
+            auto& look = scanLook.emplace();
+            if (version == 4) {
+                in.read(look.hueTurn); in.read(look.logChromaRatio);
+                in.read(look.toneInput); in.read(look.toneOutput);
+            } else {
+                std::array<std::uint32_t, 1> lutSide;
+                in.read(lutSide);
+                if (lutSide[0] < 2 || lutSide[0] > 65)
+                    throw std::runtime_error("invalid scan LUT side");
+                const auto count = std::size_t(lutSide[0]) * lutSide[0] * lutSide[0];
+                if (in.remaining() != count * sizeof(Triplet))
+                    throw std::runtime_error("mismatched scan LUT size");
+                look.lutSide = lutSide[0];
+                look.lut.resize(count);
+                in.read(look.lut);
+            }
+            if (!look.prepare()) throw std::runtime_error("invalid scan look");
+        }
         if (!in.empty() || !(f[0] > 0.0) || !(f[26] > 0.0) ||
             h[0] > 1 || h[2] > 1 || h[1] > 32 || d[0] > 1 ||
             grain[0] > 1 || grain[1] > 1 || !grain[2] || grain[2] > 32 ||
@@ -174,6 +195,7 @@ std::shared_ptr<const NegativeRenderParams> loadNegativeProfile(
             paperAxis, paperStock, {flags[0] != 0, flags[1] != 0, s[0], s[1]});
         p->glare = {flags[2] != 0, s[3], s[4], s[5]};
         p->scanLensBlur = s[19]; p->unsharpSigma = s[20]; p->unsharpAmount = s[21];
+        p->scanLook = std::move(scanLook);
         return p;
     } catch (const std::exception& e) {
         if (error) *error = e.what();

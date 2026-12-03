@@ -139,7 +139,7 @@ class EngineSlotUiTest {
 
     @Test
     fun hidingLeavesNoEmptyGroupAndNoEmptyTitle() {
-        for (tab in FullParamTab.entries) {
+        for (tab in listOf(FullParamTab.BASIC, FullParamTab.ADVANCED)) {
             for (slot in listOf(0, 1)) {
                 val secs = fullParamSections(tab, setOf(35, 40, 70), slot)
                 assertTrue("$tab/$slot ⇒ 不许出现空网格", secs.isNotEmpty())

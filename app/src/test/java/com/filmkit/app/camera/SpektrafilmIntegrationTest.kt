@@ -51,7 +51,7 @@ class SpektrafilmIntegrationTest {
         val src = File("../core/engine/src/render/FrameRenderer.cpp").readText()
         val chain = src.substringAfter("void FrameRenderer::finishStillChain(")
             .substringBefore("void FrameRenderer::", "")
-        val branch = chain.indexOf("renderSpektrafilm(c, film_src, out_rgba)")
+        val branch = chain.indexOf("renderProfiledRaw(c, film_src, out_rgba)")
         assertTrue(branch > chain.indexOf("passPc3d("))
         assertTrue(branch > chain.indexOf("const GLuint film_src"))
         assertTrue(branch < chain.indexOf("passFilm(dst_w, dst_h"))
@@ -76,7 +76,7 @@ class SpektrafilmIntegrationTest {
     @Test fun spectralWarmupStartsAfterFirstPreviewAndYieldsToCapture() {
         val src = File("src/main/java/com/filmkit/app/camera/CameraController.kt").readText()
         val spectral = src.substringAfter("private fun usesSpectralStill()").substringBefore("\n\n")
-        assertTrue(spectral.contains("rawMode && EngineScope.effectiveEngineSlot("))
+        assertTrue(spectral.contains("rawMode && EngineScope.usesRawProfile(EngineScope.effectiveEngineSlot("))
         assertTrue(spectral.contains("captureEngineOverride()"))
         val firstPreview = src.substringAfter("if (!firstFrameLogged) {").substringBefore("applyTonePref()")
         assertTrue(firstPreview.contains("if (usesSpectralStill())"))

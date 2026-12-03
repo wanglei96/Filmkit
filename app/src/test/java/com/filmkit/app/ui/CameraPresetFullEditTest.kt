@@ -57,21 +57,21 @@ class CameraPresetFullEditTest {
         val secs = fullParamSections(FullParamTab.ADVANCED, setOf(70))
         assertEquals(listOf("调整", "色彩", "质感", "只读"), secs.map { it.title })
         val tunable = secs.dropLast(1).flatMap { it.rows.flatten() }
-        // 35 = AdjustParams 21（三段饱和拆开 +2、自动白点/黑点 +2）+ ColorParams 4 + TextureParams 10 里"拍照链路真的可调"的那些
+        // 39 = AdjustParams 21 + ColorParams 4 + TextureParams 14
         // （★ PS-10：AdjustParams 15 → 17，filmic 黑白点补上滑杆）
-        assertEquals(35, CAMERA_TUNABLE_PARAMS.size)
-        assertEquals(35, tunable.size)
+        assertEquals(39, CAMERA_TUNABLE_PARAMS.size)
+        assertEquals(39, tunable.size)
         assertTrue(tunable.all { it.param != null })
         // 高级 ⊃ 基础（切档不丢项）
         assertTrue(tunable.map { it.key }.containsAll(BASIC_PARAM_KEYS))
-        // 只读组 = 无滑杆的 4 槽 + 这条预设包含的、拍照链路不读的槽（[70] 层间效应）
+        // 只读组仅含这条预设包含的、拍照链路不读的槽（[70] 层间效应）
         val ro = secs.last().rows.flatten()
         assertEquals((CAMERA_NO_SLIDER_SLOTS + 70).sorted(), ro.map { it.slot })
         assertTrue("只读格不许带滑杆", ro.all { it.param == null })
-        assertEquals("拍照生效 · 暂无滑杆", cameraParamAdjustabilityNote(26))
+        assertNull(cameraParamAdjustabilityNote(26))
         assertEquals("仅编辑器生效 · 拍照不变", cameraParamAdjustabilityNote(70))
         // 只读格的名字必须来自既有的详情表（不新造译名）
-        assertEquals("颗粒 · 尺寸", ro.first { it.slot == 27 }.label)
+        assertEquals("颗粒 · 尺寸", tunable.first { it.slot == 27 }.label)
         // ★ PS-10：黑白点**不再**是只读格（它们有了滑杆）
         assertTrue("黑白点不该再出现在只读组", ro.none { it.slot == 37 || it.slot == 38 })
     }
@@ -80,7 +80,7 @@ class CameraPresetFullEditTest {
     fun readonlyGroupExcludesLutStrengthAndEmptyPresetStillShowsNoSliderSlots() {
         // [34] LUT 强度由顶部 LUT 卡片 + 滤镜强度滑杆承载 ⇒ 不进只读组（与 presetDetailSections 同口径）
         assertEquals(CAMERA_NO_SLIDER_SLOTS.sorted(), fullEditReadonlySlots(setOf(34)))
-        // 空预设 ⇒ 只读组恰好 = 无滑杆的那 4 槽（其余"拍照不读"的槽不该凭空出现）
+        // 空预设 ⇒ 无遗留的只读颗粒槽（其余"拍照不读"的槽不该凭空出现）
         assertEquals(CAMERA_NO_SLIDER_SLOTS.sorted(), fullEditReadonlySlots(emptySet()))
         // 拍照链路读的槽不该落进只读组（它们要么可调、要么已在 NO_SLIDER 里）
         assertTrue(CAMERA_NO_SLIDER_SLOTS.all { it in CAMERA_PATH_SLOTS })
@@ -100,10 +100,11 @@ class CameraPresetFullEditTest {
     fun engineSlotIsNotShownInTheReadonlyGroup() {
         assertFalse("空预设下 [98] 不得出现在只读组", 98 in fullEditReadonlySlots(emptySet()))
         assertFalse("预设显式含 [98] 时也不得出现在只读组", 98 in fullEditReadonlySlots(setOf(98)))
-        // 防误伤：颗粒那四项本来就在只读组（"拍照生效 · 暂无滑杆"），这条过滤不得连带删掉
+        // 防误伤：颗粒四项现在均由滑杆承载
         val readonly = fullEditReadonlySlots(emptySet())
         for (slot in listOf(26, 27, 60, 61)) {
-            assertTrue("颗粒槽 [$slot] 应当仍在只读组", slot in readonly)
+            assertFalse("颗粒槽 [$slot] 已有滑杆", slot in readonly)
+            assertTrue(slot in CAMERA_TUNABLE_SLOT_PARAM)
         }
     }
 
@@ -128,7 +129,7 @@ class CameraPresetFullEditTest {
         assertEquals(6, adjust.rows.size)
         assertEquals(listOf(4, 4, 4, 4, 4, 1), adjust.rows.map { it.size })
         assertEquals(1, secs[1].rows.size)                      // 色彩 4 项 ⇒ 1 行
-        assertEquals(3, secs[2].rows.size)                      // 质感 10 项 ⇒ 3 行
+        assertEquals(4, secs[2].rows.size)                      // 质感 14 项 ⇒ 4 行
         // 每格的 key 唯一（选中态按 key 走，重复 key 会让两格一起高亮）
         val keys = secs.flatMap { it.rows.flatten() }.map { it.key }
         assertEquals(keys.size, keys.toSet().size)
@@ -142,7 +143,7 @@ class CameraPresetFullEditTest {
         assertEquals("曝光", cell.label)
         // 读数 = EditorParam 自己的 format(read(数组))，与编辑器 / 详情页同一个函数
         assertEquals(cell.param!!.format(cell.param!!.read(film)), fullParamCellValue(cell, film))
-        // 只读格走 PresetDetail 的既有格式化（颗粒尺寸 = ISO 400）
+        // 颗粒尺寸使用滑杆的既有格式化（ISO 400）
         val size = fullParamSections(FullParamTab.ADVANCED, emptySet())
             .last().rows.flatten().first { it.slot == 27 }
         assertEquals("ISO 400", fullParamCellValue(size, film))

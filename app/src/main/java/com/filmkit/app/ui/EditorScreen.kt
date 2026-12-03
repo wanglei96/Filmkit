@@ -168,11 +168,11 @@ import com.filmkit.app.camera.LocalOutline
 import com.filmkit.app.camera.MONO_UI_RANGE
 import com.filmkit.app.camera.OverwriteResult
 import com.filmkit.app.camera.PRESET_AMOUNT_UI_RANGE
-import com.filmkit.app.camera.PresetScene
 import com.filmkit.app.camera.PresetStore
 import com.filmkit.app.camera.SAT_UI_RANGE
 import com.filmkit.app.camera.SPLIT_UI_RANGE
 import com.filmkit.app.camera.StillSnapshot
+import com.filmkit.app.camera.editorExportSnapshot
 import com.filmkit.app.camera.StillSnapshotStore
 import com.filmkit.app.camera.TEMP_UI_PIVOT
 import com.filmkit.app.camera.TEMP_UI_RANGE
@@ -238,7 +238,7 @@ import com.filmkit.app.camera.localTypeSlot
 import com.filmkit.app.camera.localTypeUi
 import com.filmkit.app.camera.localWidthSlot
 import com.filmkit.app.camera.localWidthUi
-import com.filmkit.app.camera.mergePresets
+import com.filmkit.app.camera.GalleryPresetList
 import com.filmkit.app.camera.monoSlot
 import com.filmkit.app.camera.monoUi
 import com.filmkit.app.camera.normalizedSlot
@@ -249,7 +249,6 @@ import com.filmkit.app.camera.passthroughAllowed
 import com.filmkit.app.camera.pivotFraction
 import com.filmkit.app.camera.presetDeletable
 import com.filmkit.app.camera.presetId
-import com.filmkit.app.camera.presetScopeNotice
 import com.filmkit.app.camera.presetSnapshot
 import com.filmkit.app.camera.presetSparseSlots
 import com.filmkit.app.camera.radialOutline
@@ -434,6 +433,7 @@ fun EditorScreen(
     // 成片已含这一套参数）；只有用户主动点「套用原片风格」才整槽写回（[applySnapshotParams]）。
     var snapParams by remember { mutableStateOf<DoubleArray?>(null) }
     var hasSnapshot by remember { mutableStateOf(false) }
+    var sourceSnapshot by remember { mutableStateOf<StillSnapshot?>(null) }
     // 当前选中的功能大类（E2-10）：底部导航 = 调整 / 滤镜 / 质感 / 局部。面板常驻
     //（不再是可折叠区），所以这里取代了 E2-1 的 `panelOpen`。
     var tab by remember { mutableStateOf(EditorTab.ADJUST) }
@@ -483,11 +483,8 @@ fun EditorScreen(
     var cropHandle by remember { mutableStateOf<CropHandle?>(null) }
     // ── E3-1a 预设（Preset）────────────────────────────────────────────────
     // `presetMode` = 预设面板取代参数面板（与 `cropMode` **同构的独立模式**，两者互斥）；
-    // `presets` = 内存镜像（打开面板时读一次 `BuiltinPresets.all` = 用户预设 + 内置三条；
-    // 保存 / 删除后由 PresetStore 返回新列表 —— 那两条路径只动用户预设，内置包不参与）。
-    // 数据模型 / 序列化 / 稀疏化 / 套用映射全在 EditorExport.kt（纯逻辑，JVM 单测覆盖）。
     var presetMode by remember { mutableStateOf(false) }
-    var presets by remember { mutableStateOf<List<EditorPreset>>(emptyList()) }
+    val presetLibrary = rememberGalleryPresets(prefs)
     // ── E3-1c 预设强度（Amount）──────────────────────────────────────────────
     // `appliedPreset` = 当前生效的预设（**强度滑杆只在它非空时出现**：没有"正在生效的预设"就
     //   没有强度可言）；`presetBase` = **套用前**的参数快照（强度每次从它重算 ⇒ 幂等、不累积
@@ -756,15 +753,10 @@ fun EditorScreen(
     // 强度滑杆是 E3-1c。这里的三件事全部**复用**既有机制（applySnapshotParams / applyLut /
     // recordHistory / rerender），没有一条新的渲染或撤销通路。
 
-    /** 打开 / 收起预设面板（底栏「预设」）：打开时读一次 prefs；与裁剪模式互斥（两块都取代参数面板） */
+    /** 打开 / 收起预设面板；与裁剪模式互斥。 */
     fun togglePresets() {
         presetMode = !presetMode
-        if (presetMode) {
-            // ★ P-2c：用户预设 + 内置三条（`BuiltinPresets.all`）—— 直接用 `PresetStore.load`
-            // 会让内置包在面板里根本看不见。
-            presets = BuiltinPresets.all(context, prefs)
-            cropMode = false
-        }
+        if (presetMode) cropMode = false
     }
 
     /**
@@ -806,10 +798,7 @@ fun EditorScreen(
             lutId = lutId,
             lutStrength = if (lutId != null) film[34] else 1.0,
         )
-        // ★ P-2c：**不能**直接把 PresetStore 的返回值赋给 `presets` —— 那个列表只含用户预设，
-        // 赋值会让内置三条当场从面板上消失（保存一条预设后"内置不见了"，直到重开面板）。
-        // 合并口径与 [BuiltinPresets.all] 完全一致（用户在前 + 内置在后 + 按 id 去重）。
-        presets = mergePresets(PresetStore.upsert(prefs, p), BuiltinPresets.load(context))
+        PresetStore.upsert(prefs, p)
         status = "已保存预设：${p.name}（${p.slots.size} 项参数）"
         EngineBridge.nativeAppendLog(
             EngineBridge.LEVEL_INFO, "app", "preset.save",
@@ -964,8 +953,8 @@ fun EditorScreen(
 
     /** 删除预设（二次确认在面板里）：只动 prefs 与列表，**不动当前参数、画面与撤销栈** */
     fun deletePreset(p: EditorPreset) {
-        // ★ P-2c：同 savePreset —— 合并内置包，否则删一条用户预设会让内置三条从面板上消失。
-        presets = mergePresets(PresetStore.delete(prefs, p.id), BuiltinPresets.load(context))
+        if (!presetDeletable(p)) return
+        PresetStore.delete(prefs, p.id)
         if (appliedPreset?.id == p.id) clearAppliedPreset()   // ★ E3-1c：生效中的预设被删 ⇒ 强度行收起
         status = "已删除预设：${p.name}"
     }
@@ -1220,6 +1209,7 @@ fun EditorScreen(
         overwrite: Boolean,
         target: Uri,
         origBytes: ByteArray?,
+        origin: StillSnapshot?,
     ) {
         val jpeg = encodeEditorJpeg(out, prefs.getInt("jpeg_quality", 100))
         if (jpeg == null || jpeg.isEmpty()) {
@@ -1237,7 +1227,7 @@ fun EditorScreen(
                     StillSnapshotStore.save(
                         context,
                         StillSnapshotStore.fileNameOf(context, target) ?: source?.name.orEmpty(),
-                        StillSnapshot(snapshot, lutId.orEmpty(), lutK.toDouble(), now),
+                        editorExportSnapshot(origin, snapshot, lutId.orEmpty(), lutK.toDouble(), now),
                     )
                     finish("已覆盖原片")
                 }
@@ -1254,7 +1244,7 @@ fun EditorScreen(
                 StillSnapshotStore.save(
                     context,
                     StillSnapshotStore.fileNameOf(context, saved) ?: outName,
-                    StillSnapshot(snapshot, lutId.orEmpty(), lutK.toDouble(), now),
+                    editorExportSnapshot(origin, snapshot, lutId.orEmpty(), lutK.toDouble(), now),
                 )
                 finish("已另存为 $outName")
             }
@@ -1276,6 +1266,7 @@ fun EditorScreen(
     fun exportNow(overwrite: Boolean) {
         val src = source ?: return
         val snapshot = params?.copyOf() ?: return
+        val origin = sourceSnapshot
         val target = uri
         if (exporting || target == null) return
 
@@ -1327,7 +1318,7 @@ fun EditorScreen(
                     StillSnapshotStore.save(
                         context,
                         StillSnapshotStore.fileNameOf(context, saved) ?: outName,
-                        StillSnapshot(snapshot, lutId.orEmpty(), lutK.toDouble(), now),
+                        editorExportSnapshot(origin, snapshot, lutId.orEmpty(), lutK.toDouble(), now, passthrough = true),
                     )
                     finish("已另存为 $outName")
                 }
@@ -1354,7 +1345,7 @@ fun EditorScreen(
                 }
                 exportExec.execute {
                     try {
-                        saveResult(out, outName, snapshot, now, overwrite, target, origBytes)
+                        saveResult(out, outName, snapshot, now, overwrite, target, origBytes, origin)
                     } finally {
                         out.recycle()
                     }
@@ -1402,6 +1393,7 @@ fun EditorScreen(
                         film = film,
                         snapFilm = snap?.let { editorParams(it.params) },
                         hasSnapshot = snap != null,
+                        sourceSnapshot = snap,
                         // 资产加载失败时不算"选中"：否则 UI 显示选中、引擎里却没有这个 LUT
                         lutId = if (lut != null) entry.id else null,
                         snapLutId = snapId,
@@ -1415,6 +1407,7 @@ fun EditorScreen(
                 openParams = init.film.copyOf()
                 snapParams = init.snapFilm
                 hasSnapshot = init.hasSnapshot
+                sourceSnapshot = init.sourceSnapshot
                 lutId = init.lutId
                 snapLutId = init.snapLutId
                 snapLutK = init.snapLutK
@@ -1435,9 +1428,8 @@ fun EditorScreen(
                 // 并 reset 了历史栈基线，applyPreset 只把预设的**稀疏槽**覆盖上去
                 //（presetSnapshot）。反过来（先预设、再基线）会把预设整个抹掉 ⇒ 用户点了预设、
                 // 画面还是原片。applyPreset 三个分支内部都会 rerender() ⇒ 这里不重复调用。
-                // ★ P-2c：列表必须与查看页那一份**同一个来源**（`BuiltinPresets.all`）——
-                // 查看页能列出内置三条、这里却查不到，表现就是"点了内置预设、进编辑器毫无变化"。
-                val startPreset = initialPresetOf(BuiltinPresets.all(context, prefs), initialPresetId)
+                val library = BuiltinPresets.forGallery(context, prefs)
+                val startPreset = initialPresetOf(library.presets, initialPresetId)?.takeIf(library::canApply)
                 if (startPreset != null) applyPreset(startPreset) else rerender()
             }
         }
@@ -1845,7 +1837,7 @@ fun EditorScreen(
                 // 删除（二次确认 + 内置只读）。**改不了任何已保存的预设**（没有编辑 / 重命名 /
                 // 复制 / 更新为当前设置）；要改请去拍照界面（面板上那行引导文案）。
                 PresetPanel(
-                    presets = presets,
+                    library = presetLibrary,
                     canSave = params != null,
                     status = status,
                     // ★ E3-1c 强度：只在"有生效中的预设"时出现（Lightroom 的 Preset Amount 同款：
@@ -2138,6 +2130,7 @@ private class EditorInit(
     /** 快照里的**参数**（E2-21）：打开时不下发，只由「套用原片风格」主动写回；null = 无快照 */
     val snapFilm: DoubleArray?,
     val hasSnapshot: Boolean,
+    val sourceSnapshot: StillSnapshot?,
     val lutId: String?,
     /** 快照里**原片**用的 LUT id（≠ [lutId]：用户可能已改选或关闭；null = 原片没记 LUT） */
     val snapLutId: String?,
@@ -3121,13 +3114,11 @@ private fun CropToolBar(
  * 列表项显示"名称 + 分组 + **参数摘要**"而不是缩略图：缩略图必须用**用户自己的照片**渲染
  *（Lightroom / Capture One 都如此），预烘焙的通用图反而会误导（调研 §5.1 D5）。
  *
- * 刷新纪律（★ P-2c 的坑）：新增 / 删除两条写路径**一律**
- * `mergePresets(PresetStore.xxx(...), BuiltinPresets.load(context))` —— 只赋 `PresetStore`
- * 的返回值会让**内置三条当场从面板上消失**（回归哨兵见 `PresetPanelUiTest`）。
+ * 共享预设库观察保存、删除和排序，三处列表由同一份数据更新。
  */
 @Composable
 private fun PresetPanel(
-    presets: List<EditorPreset>,
+    library: GalleryPresetList,
     /** 参数已就绪（首帧前不能保存 / 套用） */
     canSave: Boolean,
     /** 与参数面板共用同一行提示（新增 / 套用 / 删除的结果都在这里回显） */
@@ -3148,6 +3139,7 @@ private fun PresetPanel(
     onHandleDrag: (Float) -> Unit,
     onTogglePanel: () -> Unit,
 ) {
+    val presets = library.presets
     val context = LocalContext.current
     var name by remember { mutableStateOf("") }
     var group by remember { mutableStateOf("") }
@@ -3221,7 +3213,9 @@ private fun PresetPanel(
                 onBack = { detailId = null },
                 onApply = { onApply(detail) },
                 // ★ 0.12.91：图片未加载完（canSave=false）时「套用」置灰，不再"点了才静默失败"
-                applyEnabled = canSave,
+                applyEnabled = canSave && library.canApply(detail),
+                waitingForImage = !canSave && library.canApply(detail),
+                notice = library.notice(detail),
                 // ★ PS-2b：删除保留（用户："可以删除"）；内置预设那枚按钮**不渲染**（P-2c 的纪律：
                 // 不做"点了才报错"），换成一句"内置预设 · 只读"。
                 onDelete = { pendingDelete = detail },
@@ -3334,7 +3328,8 @@ private fun PresetPanel(
                             lutLabel = p.lutId?.let { id -> LutLibrary.byId(context, id)?.label },
                         ),
                         // ★ PS-2b：套用可用性由动作清单判（[editorPresetActions]，参数没就绪时置灰）
-                        paramsReady = canSave,
+                        paramsReady = canSave && library.canApply(p),
+                        notice = library.notice(p),
                         onApply = { onApply(p) },
                         // ★ U-6a：点名称区进只读详情（行尾「›」是入口提示）
                         onOpenDetail = { detailId = p.id },
@@ -3514,6 +3509,7 @@ private fun PresetRow(
     summary: String,
     /** ★ PS-2b：当前参数已就绪（套用的唯一前置条件，由 [editorPresetActions] 判） */
     paramsReady: Boolean,
+    notice: String?,
     onApply: () -> Unit,
     onOpenDetail: () -> Unit,
     /** ★ PS-1：打开「⋯」操作菜单 */
@@ -3579,7 +3575,7 @@ private fun PresetRow(
             )
             // ★ P-5：**单独一行**而不是拼进摘要 —— 摘要本身就会截断，拼进去会把后半句
             //（"编辑器里不生效"）截掉，只剩半句话比不提示更糟。全部生效 ⇒ null ⇒ 不占行。
-            presetScopeNotice(p, PresetScene.EDITOR)?.let { notice ->
+            notice?.let {
                 Text(
                     notice,
                     color = FilmTheme.CreamDim,
@@ -3656,7 +3652,9 @@ private fun PresetDetailPanel(
     onApply: () -> Unit,
     onDelete: () -> Unit,
     /** ★ 0.12.91：图片参数是否就绪（false ⇒ 「套用」置灰 + 文案，不静默失败） */
-    applyEnabled: Boolean = true,
+    applyEnabled: Boolean,
+    waitingForImage: Boolean,
+    notice: String?,
 ) {
     val lut = presetLutLine(p)
     Column(
@@ -3706,6 +3704,9 @@ private fun PresetDetailPanel(
                 .padding(horizontal = 16.dp, vertical = 3.dp),
         )
         // ③ 参数清单（★ PS-1 起与编辑面板**共用** [PresetParamList]：同一份渲染，不会各写一套）
+        notice?.let {
+            Text(it, color = FilmTheme.CreamDim, fontSize = 11.sp, modifier = Modifier.padding(horizontal = 16.dp))
+        }
         PresetParamList(slots = p.slots, lut = lut, maxHeight = 208.dp)
         // ④ 操作：**套用**（主）/ **删除**（仅用户预设，二次确认复用面板那份）——
         //    ★ PS-2b：这里没有"改这条预设"的按钮，一个都没有（改预设去拍照界面）。
@@ -3726,7 +3727,7 @@ private fun PresetDetailPanel(
                     .pressScale(pressedScale = 0.94f, enabled = applyEnabled, onTap = onApply)
                     .padding(horizontal = 12.dp, vertical = 6.dp),
             )
-            if (!applyEnabled) {
+            if (waitingForImage) {
                 Spacer(Modifier.width(8.dp))
                 Text("图片加载中…", color = DisabledInk, fontSize = 11.sp, maxLines = 1)
             }
@@ -4278,7 +4279,7 @@ internal fun editorPresetActions(p: EditorPreset, paramsReady: Boolean): List<Pr
  * 存进这条预设"是用户在编辑器里最自然的念头。不说清楚去哪改，用户只会得出"功能坏了"的结论
  * —— 与 PS-1 那次投诉同型的问题（入口/规则不写在界面上）。
  */
-internal fun editorPresetManageHint(): String = "新增 / 删除预设在这里；修改已保存的预设请到拍照界面"
+internal fun editorPresetManageHint(): String = "新增 / 删除预设在这里；修改或排序请到拍照界面"
 
 internal enum class ExitTarget { BACK, GALLERY }
 

@@ -7,6 +7,7 @@ import kotlin.math.abs
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Assert.assertNull
 import org.junit.Test
 
 /**
@@ -210,7 +211,7 @@ class BuiltinPresetsTest {
         assertRecipe(
             "builtin_leica_bw",
             // ⚠ [27]=400 与 [67]=80 都不在 slots 里：两者都等于恒等值
-            setOf(4, 5, 6, 7, 8, 9, 10, 26, 37, 38, 66, 68),
+            setOf(4, 5, 6, 7, 8, 9, 10, 26, 37, 38, 66, 67, 68),
             4 to 1.3448,
             5 to 0.1928, 6 to 0.0449, 7 to 0.1985,
             8 to 0.311, 9 to 0.3028, 10 to 0.3148,
@@ -335,6 +336,33 @@ class BuiltinPresetsTest {
         val res = presetsFromJson(jsonText)
         assertEquals("内置包不得有被跳过的条目/槽：${res.skipped}", emptyList<String>(), res.skipped)
         assertEquals(7, res.presets.size)
+    }
+
+    @Test
+    fun cameraPackageLoadsDigitalM9AndThreeSpectralRecipes() {
+        val res = presetsFromJson(File("src/main/assets/${BuiltinPresets.CAMERA_ASSET_PATH}").readText())
+        assertTrue(res.skipped.toString(), res.skipped.isEmpty())
+        assertEquals(4, res.presets.size)
+        for (p in res.presets.filter { it.id != "builtin_leica_m9" }) {
+            assertEquals(EngineScope.SPEKTRAFILM_SLOT, cameraPresetParams(p)[98].toInt())
+            val spectral = requireNotNull(p.capture.spectral)
+            val profile = "${spectral.film}--${spectral.paper.ifEmpty { "direct" }}.skp"
+            assertTrue(profile, File("src/main/assets/spektrafilm/$profile").isFile)
+        }
+        val m9 = res.presets.single { it.id == "builtin_leica_m9" }
+        assertEquals(EngineScope.DIGITAL_SLOT, cameraPresetParams(m9)[98].toInt())
+        assertNull(m9.capture.spectral)
+        assertEquals(DigitalCameraSettings(), m9.capture.digital)
+        assertEquals(-0.7, presetEvOffset(m9.slots), 0.0)
+        assertEquals(0.0, effectiveExposureEv(0.7, 0.0, presetEvOffset(m9.slots)), 0.0)
+        val positive = requireNotNull(res.presets.single { it.id == "builtin_ricoh_positive" }.capture.spectral)
+        val negative = requireNotNull(res.presets.single { it.id == "builtin_ricoh_negative" }.capture.spectral)
+        assertEquals("filmkit_ricoh_positive", positive.film)
+        assertEquals(0.0, positive.halation, 0.0)
+        assertEquals(0.0, positive.scatter, 0.0)
+        assertEquals(0.0, positive.unsharpAmount, 0.0)
+        assertEquals("filmkit_ricoh_negative", negative.film)
+        assertTrue(positive.paper.isEmpty() && negative.paper.isEmpty())
     }
 
     // ── ⑥ 解析失败降级（坏 JSON ⇒ 空列表且不抛）──────────────────────────

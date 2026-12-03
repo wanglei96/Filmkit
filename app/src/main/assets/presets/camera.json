@@ -1,0 +1,42 @@
+[
+  {
+    "schema": 2,
+    "id": "builtin_leica_m9",
+    "name": "徕卡一瞬",
+    "group": "徕卡",
+    "source": "builtin",
+    "note": "以 Leica M9 原厂直出为参考，曝光偏移 -0.7 EV 抵消默认基准 +0.7 EV，对齐总 EV 0 标定",
+    "params": { "engine_slot": 3, "exposure_ev": -0.7 },
+    "capture": { "digital": { "id": "leica_m9", "sharpRadius": 0.7, "sharpAmount": 0.35 } }
+  },
+  {
+    "schema": 2,
+    "id": "builtin_ricoh_negative",
+    "name": "理光负片",
+    "group": "理光",
+    "source": "builtin",
+    "note": "以 Ricoh GR III 负片直出为参考",
+    "params": { "engine_slot": 2 },
+    "capture": { "spektrafilm": { "film": "filmkit_ricoh_negative", "paper": "" } }
+  },
+  {
+    "schema": 2,
+    "id": "builtin_ricoh_positive",
+    "name": "理光正片",
+    "group": "理光",
+    "source": "builtin",
+    "note": "以 Ricoh GR III 正片直出为参考",
+    "params": { "engine_slot": 2 },
+    "capture": { "spektrafilm": { "film": "filmkit_ricoh_positive", "paper": "", "halation": 0.0, "scatter": 0.0, "unsharpAmount": 0.0 } }
+  },
+  {
+    "schema": 2,
+    "id": "builtin_kodak_g200",
+    "name": "柯达G200",
+    "group": "柯达",
+    "source": "builtin",
+    "note": "Kodak Gold 200 / Kodak Vision 2383",
+    "params": { "engine_slot": 2 },
+    "capture": { "spektrafilm": { "film": "kodak_gold_200", "paper": "kodak_2383" } }
+  }
+]

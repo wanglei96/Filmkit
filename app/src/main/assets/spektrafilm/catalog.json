@@ -1588,6 +1588,51 @@
       "sha256": "9d47591d630c4542305acbaad97dab0e8b5d5359da679e2203666d74cfe53460",
       "response": "kodak_vision3_50d.response",
       "responseSha256": "c5513ed9b83052d93f84846c91cb30633bfa517b52827cd47e849ef1b9a74af0"
+    },
+    {
+      "id": "filmkit_ricoh_negative--direct",
+      "film": "filmkit_ricoh_negative",
+      "filmName": "\u7406\u5149\u8d1f\u7247",
+      "positive": true,
+      "paper": "",
+      "paperName": "",
+      "asset": "filmkit_ricoh_negative--direct.skp",
+      "sha256": "727f8c9d338663fcbbf6be3cf5ad1b2b0242d36d817cbf9f2b60be60edd56733",
+      "response": "fujifilm_provia_100f.response",
+      "responseSha256": "b964461c5b2b2f7ddeb5c5d8bddb30d4693081acf414fb40ccdea0fe000d037e",
+      "scanName": "Provia 100F \u76f4\u626b \u00b7 \u7406\u5149\u8d1f\u7247\u6821\u51c6",
+      "outputLook": "ricoh-negative",
+      "base": "fujifilm_provia_100f--direct"
+    },
+    {
+      "id": "filmkit_leica_m9--direct",
+      "film": "filmkit_leica_m9",
+      "filmName": "\u5f95\u5361\u4e00\u77ac",
+      "positive": true,
+      "paper": "",
+      "paperName": "",
+      "asset": "filmkit_leica_m9--direct.skp",
+      "sha256": "13a623f73c00aaaa4fa9121bada315efd26fd6af125c7566e6c0567b886ccaea",
+      "response": "kodak_ektachrome_100.response",
+      "responseSha256": "6f2998ecd4b0ca998de47a8457d5f6bbc51cf1aa6289b4751781f730b2846818",
+      "scanName": "M9 \u539f\u5382 Normal \u00b7 Ektachrome 100 \u76f4\u626b",
+      "outputLook": "leica-m9",
+      "base": "kodak_ektachrome_100--direct"
+    },
+    {
+      "id": "filmkit_ricoh_positive--direct",
+      "film": "filmkit_ricoh_positive",
+      "filmName": "\u7406\u5149\u6b63\u7247",
+      "positive": true,
+      "paper": "",
+      "paperName": "",
+      "asset": "filmkit_ricoh_positive--direct.skp",
+      "sha256": "f381ef5a65baa97beba08f6849b06c0fd719a96e9a0891b3ba1ca28fa70a1edc",
+      "response": "fujifilm_provia_100f.response",
+      "responseSha256": "b964461c5b2b2f7ddeb5c5d8bddb30d4693081acf414fb40ccdea0fe000d037e",
+      "scanName": "Provia 100F \u76f4\u626b \u00b7 \u7406\u5149\u6b63\u7247\u6821\u51c6",
+      "outputLook": "ricoh-positive",
+      "base": "fujifilm_provia_100f--direct"
     }
   ]
 }

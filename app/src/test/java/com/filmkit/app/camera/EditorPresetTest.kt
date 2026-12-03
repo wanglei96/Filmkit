@@ -237,6 +237,11 @@ class EditorPresetTest {
             slots = mapOf(0 to 0.5, 34 to 0.85, 88 to 153.84615384615384, 90 to -0.2),
             lutId = "kodak_portra_400",
             lutStrength = 0.85,
+            capture = CameraPresetCapture(
+                spectral = SpektrafilmSettings(film = "fujifilm_velvia_100", paper = "", grain = true, dir = 1.25),
+                mfnr = 0,
+                hdr = false,
+            ),
         )
         // [34] 是构造进来的坏数据（正常路径不会产生）⇒ 读取侧应把它洗掉
         val back = presetsFromJson(presetsToJson(listOf(p))).presets.single()
@@ -250,6 +255,7 @@ class EditorPresetTest {
         assertEquals(mapOf(0 to 0.5, 88 to 153.84615384615384, 90 to -0.2), back.slots)
         assertEquals("kodak_portra_400", back.lutId)
         assertEquals(0.85, back.lutStrength, 0.0)
+        assertEquals(p.capture, back.capture)
     }
 
     /** 存 → 读 → 套用 == 原参数（从**恒等底**出发时逐槽精确相等） */
@@ -270,6 +276,7 @@ class EditorPresetTest {
         val back = presetsFromJson("[$json]").presets.single()
         assertNull(back.lutId)
         assertEquals(1.0, back.lutStrength, 0.0)
+        assertEquals(CameraPresetCapture(), back.capture)
     }
 
     /** 键序固定（便于 diff / 人工核对）：schema 在最前、`params` 按**槽位号升序**且键是语义名 */

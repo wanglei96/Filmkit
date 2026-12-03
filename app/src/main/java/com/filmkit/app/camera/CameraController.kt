@@ -6,6 +6,7 @@ import android.graphics.Bitmap
 import android.graphics.ImageFormat
 import android.graphics.SurfaceTexture
 import android.hardware.camera2.CameraCaptureSession
+import android.hardware.camera2.CameraAccessException
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
@@ -36,6 +37,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.roundToInt
 
 /**
@@ -56,6 +58,17 @@ internal fun selectOpenLens(
         ?: pool.firstOrNull { it.id == previousId }
         ?: pool.minByOrNull { kotlin.math.abs(it.equivMm - 24f) }
 }
+
+internal data class CompositionCameraState(
+    val sessionKey: String,
+    val configurationKey: String,
+    val viewGeneration: Long,
+    val zoomEquiv: Float,
+    val ready: Boolean,
+    val settled: Boolean,
+    /** Actual display submission time, in elapsedRealtime milliseconds. */
+    val timestampMs: Long,
+)
 
 class CameraController(private val context: Context, private val render: RenderClient) {
 
@@ -93,7 +106,9 @@ class CameraController(private val context: Context, private val render: RenderC
     @Volatile
     private var filmParams: DoubleArray = CameraPresets.standard()
 
-    var compositionPreviewOnly by mutableStateOf(false)
+    var digitalCameraSelected by mutableStateOf(false)
+        private set
+    var spektrafilmSelected by mutableStateOf(false)
         private set
 
     @Volatile
@@ -194,7 +209,7 @@ class CameraController(private val context: Context, private val render: RenderC
     @Volatile
     private var burstHlUnderEv = 0.0
     @Volatile private var captureFilm: DoubleArray? = null
-    @Volatile private var captureSpectral: SpektrafilmCapture? = null
+    @Volatile private var captureSpectral: CameraRenderCapture? = null
     @Volatile private var captureHdr = false
 
     private fun acceptedCaptureFilm(compensate: Boolean = false): DoubleArray {
@@ -224,15 +239,15 @@ class CameraController(private val context: Context, private val render: RenderC
      * 描述"这张片子实际用了什么"，不能记一个没生效的 id。强度直接用下发数组的 [34]，
      * 不另立来源（applyLutStrengthPref 就是写这一槽）。
      */
-    private fun snapshotOf(film: DoubleArray, spectral: SpektrafilmCapture? = captureSpectral): StillSnapshot = StillSnapshot(
+    private fun snapshotOf(film: DoubleArray, spectral: CameraRenderCapture? = captureSpectral): StillSnapshot = StillSnapshot(
         params = film.copyOf(),
-        lutId = if (film.getOrElse(98) { 1.0 }.toInt() != EngineScope.SPEKTRAFILM_SLOT && currentLut != null)
+        lutId = if (!EngineScope.usesRawProfile(film.getOrElse(98) { 1.0 }.toInt()) && currentLut != null)
             appPrefs.getString("lut_id", "").orEmpty() else "",
         lutK = if (film.size > 34) film[34] else 1.0,
-        engineProfile = spectral?.recipe?.id.orEmpty(),
-        engineProfileSha256 = spectral?.recipe?.sha256.orEmpty(),
-        engineProfileTitle = spectral?.recipe?.title.orEmpty(),
-        engineResponseSha256 = spectral?.recipe?.responseSha256.orEmpty(),
+        engineProfile = spectral?.profileId.orEmpty(),
+        engineProfileSha256 = spectral?.profileSha256.orEmpty(),
+        engineProfileTitle = spectral?.profileTitle.orEmpty(),
+        engineResponseSha256 = spectral?.responseSha256.orEmpty(),
         engineOptions = spectral?.options?.copyOf() ?: doubleArrayOf(),
         hdrRequested = captureHdr,
     )
@@ -316,6 +331,170 @@ class CameraController(private val context: Context, private val render: RenderC
 
     @Volatile
     private var firstFrameLogged = false
+
+    private data class CompositionPresentation(
+        val key: String,
+        val timestampMs: Long,
+        val sensorTimestampNs: Long,
+    )
+
+    private data class CompositionRepeatingRequest(
+        val session: CameraCaptureSession,
+        val request: CaptureRequest,
+        val openGeneration: Int,
+        val zoomRatio: Float,
+        val usesZoomRatio: Boolean,
+        val characteristics: CameraCharacteristics?,
+        val activeArray: android.graphics.Rect,
+    )
+
+    private data class CompositionMetadata(
+        val control: CompositionRepeatingRequest,
+        val sensorTimestampNs: Long,
+        val receivedAtMs: Long,
+        val afState: Int?,
+        val aeState: Int?,
+        val afMode: Int?,
+        val aeMode: Int?,
+        val lensState: Int?,
+        val focusDistance: Float?,
+        val sensitivity: Int?,
+        val exposureTimeNs: Long?,
+        val aeLocked: Boolean?,
+        val zoomRatio: Float,
+        val zoomAppliedAtNs: Long,
+        val controlsAppliedAtNs: Long,
+    )
+
+    @Volatile private var compositionPresentation: CompositionPresentation? = null
+    @Volatile private var compositionRepeatingRequest: CompositionRepeatingRequest? = null
+    @Volatile private var compositionMetadata: CompositionMetadata? = null
+    private val compositionViewEpoch = java.util.concurrent.atomic.AtomicLong(0)
+    private var compositionCameraLogPhase = ""
+    private var compositionCameraLogAtMs = 0L
+
+    fun compositionViewGeneration(): Long = compositionViewEpoch.get()
+
+    fun compositionFrameTimestampMs(): Long = compositionPresentation?.timestampMs ?: 0L
+
+    private fun compositionConfigurationKey(): String =
+        "${rawPreviewRecipeGeneration.get()}/$orientationStep/$captureAspect/$rawMode"
+
+    private fun compositionTransformKey(): String =
+        "$openGen/${compositionViewEpoch.get()}/${compositionConfigurationKey()}/$zoomRatio"
+
+    private fun compositionZoomMatches(actual: Float, requested: Float): Boolean =
+        actual.isFinite() && actual > 0f &&
+            kotlin.math.abs(actual - requested) <= maxOf(0.002f, requested * 0.002f)
+
+    private fun compositionReady(
+        presentation: CompositionPresentation?,
+        metadata: CompositionMetadata?,
+        nowNs: Long,
+    ): Boolean {
+        if (!started || !firstFrameLogged || capturing || rendersInFlight.get() != 0 ||
+            camera == null || session == null || stillReader == null ||
+            presentation == null || metadata == null
+        ) return false
+        val control = compositionRepeatingRequest ?: return false
+        val nowMs = nowNs / 1_000_000L
+        if (metadata.control !== control || control.session !== session ||
+            control.openGeneration != openGen ||
+            presentation.key != compositionTransformKey() ||
+            nowMs - presentation.timestampMs !in 0L until 500L ||
+            nowMs - metadata.receivedAtMs !in 0L until 500L ||
+            metadata.sensorTimestampNs <= 0L
+        ) return false
+        if (control.characteristics?.get(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE) ==
+            CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME &&
+            nowNs - metadata.sensorTimestampNs !in 0L until 500_000_000L
+        ) return false
+        return compositionZoomMatches(metadata.zoomRatio, zoomRatio) &&
+            compositionZoomMatches(control.zoomRatio, zoomRatio) &&
+            metadata.zoomAppliedAtNs > 0L &&
+            presentation.sensorTimestampNs >= metadata.zoomAppliedAtNs
+    }
+
+    /** Stable scene identity. Readiness gates sampling and capture separately. */
+    fun compositionFrameKey(): String = compositionTransformKey()
+
+    /** Main-thread snapshot. zoomEquiv is result-confirmed, or zero before current metadata. */
+    @androidx.annotation.MainThread
+    internal fun compositionCameraState(): CompositionCameraState {
+        val nowNs = SystemClock.elapsedRealtimeNanos()
+        val presentation = compositionPresentation
+        val metadata = compositionMetadata
+        val control = compositionRepeatingRequest
+        val ready = compositionReady(presentation, metadata, nowNs)
+        val fixedFocus = control?.characteristics
+            ?.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) == 0f
+        val focusSettled = metadata != null &&
+            metadata.lensState != CaptureResult.LENS_STATE_MOVING &&
+            metadata.afState != CaptureResult.CONTROL_AF_STATE_ACTIVE_SCAN &&
+            metadata.afState != CaptureResult.CONTROL_AF_STATE_PASSIVE_SCAN &&
+            (fixedFocus ||
+                (manualFocus && metadata.afMode == CaptureResult.CONTROL_AF_MODE_OFF) ||
+                metadata.afState == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED ||
+                metadata.afState == CaptureResult.CONTROL_AF_STATE_PASSIVE_FOCUSED)
+        val exposureSettled = metadata != null &&
+            ((manualExposure && metadata.aeMode == CaptureResult.CONTROL_AE_MODE_OFF) ||
+                metadata.aeState == CaptureResult.CONTROL_AE_STATE_CONVERGED ||
+                metadata.aeState == CaptureResult.CONTROL_AE_STATE_FLASH_REQUIRED ||
+                metadata.aeState == CaptureResult.CONTROL_AE_STATE_LOCKED)
+        val actualZoom = metadata?.takeIf {
+            it.control === control && control?.session === session && control.openGeneration == openGen &&
+                it.zoomRatio.isFinite() && it.zoomRatio > 0f
+        }?.zoomRatio
+        val configurationKey = compositionConfigurationKey()
+        val controlsPresented = metadata != null && metadata.controlsAppliedAtNs > 0L &&
+            presentation != null && presentation.sensorTimestampNs >= metadata.controlsAppliedAtNs
+        val state = CompositionCameraState(
+            sessionKey = "$openGen/$configurationKey",
+            configurationKey = configurationKey,
+            viewGeneration = compositionViewEpoch.get(),
+            zoomEquiv = actualZoom?.let { currentLensEquiv() * it } ?: 0f,
+            ready = ready,
+            settled = ready && controlsPresented && focusSettled && exposureSettled,
+            timestampMs = presentation?.timestampMs ?: 0L,
+        )
+        logCompositionCamera(state, metadata, nowNs / 1_000_000L)
+        return state
+    }
+
+    /** Only AI's main-thread polling emits diagnostics. Timestamps never enter the phase key. */
+    private fun logCompositionCamera(state: CompositionCameraState, metadata: CompositionMetadata?, nowMs: Long) {
+        val phase = "${state.ready}/${state.settled}/${metadata?.afState}/${metadata?.aeState}/" +
+            "${metadata?.afMode}/${metadata?.aeMode}/${metadata?.lensState}"
+        if (phase == compositionCameraLogPhase && nowMs - compositionCameraLogAtMs < 3000L) return
+        compositionCameraLogPhase = phase
+        compositionCameraLogAtMs = nowMs
+        EngineBridge.nativeAppendLog(EngineBridge.LEVEL_INFO, "app", "composition.camera", kv(
+            "actualZoom" to metadata?.zoomRatio, "requestZoom" to zoomRatio,
+            "zoomSource" to if (metadata?.control?.usesZoomRatio == true) "ratio" else "crop",
+            "zoomEquiv" to state.zoomEquiv, "ready" to state.ready, "settled" to state.settled,
+            "af" to metadata?.afState, "ae" to metadata?.aeState,
+            "afMode" to metadata?.afMode, "aeMode" to metadata?.aeMode,
+            "lensState" to metadata?.lensState, "focus" to metadata?.focusDistance,
+            "iso" to metadata?.sensitivity, "exposureNs" to metadata?.exposureTimeNs,
+            "aeLock" to metadata?.aeLocked, "generation" to state.viewGeneration, "openGen" to openGen,
+            "requestCurrent" to (metadata != null && metadata.control === compositionRepeatingRequest),
+            "metadataAgeMs" to metadata?.let { nowMs - it.receivedAtMs },
+            "presentAgeMs" to compositionPresentation?.let { nowMs - it.timestampMs },
+            "sensorTimestampNs" to metadata?.sensorTimestampNs,
+            "presentSensorNs" to compositionPresentation?.sensorTimestampNs,
+            "zoomAppliedNs" to metadata?.zoomAppliedAtNs,
+            "controlsAppliedNs" to metadata?.controlsAppliedAtNs,
+        ))
+    }
+
+    /** True means the existing capture path accepted the request, not that saving has finished. */
+    @androidx.annotation.MainThread
+    internal fun tryCompositionCapture(): Boolean {
+        val state = compositionCameraState()
+        if (!state.ready || !state.settled) return false
+        capture()
+        return capturing
+    }
 
     // @Volatile：capturing 现在由相机回调线程**提前**置 false（v0.10.81 起不再等
     // 渲染回调），UI 线程在 capture() 里读 —— 跨线程可见性必须显式声明。
@@ -659,6 +838,7 @@ class CameraController(private val context: Context, private val render: RenderC
             ?: pool.minByOrNull { it.equivMm }
             ?: return
         val idx = backLenses.indexOf(lens)
+        compositionViewEpoch.incrementAndGet()
         zoomRatio = (target / lens.equivMm).coerceIn(1f, maxZoom)
         EngineBridge.nativeAppendLog(
             EngineBridge.LEVEL_INFO, "camera", "focal.set",
@@ -683,6 +863,7 @@ class CameraController(private val context: Context, private val render: RenderC
             )
             return
         }
+        compositionViewEpoch.incrementAndGet()
         activeLensIdx = backLenses.indexOf(lens).coerceAtLeast(0)
         started = false
         stopInternalKeepClient(lens.id)
@@ -693,8 +874,63 @@ class CameraController(private val context: Context, private val render: RenderC
     }
 
     fun setZoom(ratio: Float) {
+        compositionViewEpoch.incrementAndGet()
         zoomRatio = ratio.coerceIn(1f, maxZoom)
         rebuildRepeating()
+    }
+
+    private fun enabledZoomLenses(): List<LensInfo> = backLenses.filter {
+        it.enabled && appPrefs.getBoolean("lens_on_${it.id}", it.enabled)
+    }
+
+    private fun selectZoomLens(targetEquiv: Float, pool: List<LensInfo>): LensInfo? {
+        val current = backLenses.getOrNull(activeLensIdx)?.takeIf { it in pool }
+        val selected = pool.filter { it.equivMm <= targetEquiv * 1.05f }.maxByOrNull { it.equivMm }
+            ?: pool.minByOrNull { it.equivMm }
+            ?: return null
+        if (current != null && selected.id != current.id) {
+            val switchPoint = maxOf(current.equivMm, selected.equivMm) / 1.05f
+            if (targetEquiv in switchPoint * 0.97f..switchPoint * 1.03f) return current
+        }
+        return selected
+    }
+
+    private fun zoomLimit(lens: LensInfo): Float {
+        val characteristics = if (lens.id == currentLensId) curCharacteristics else {
+            val manager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+            manager.getCameraCharacteristics(lens.id)
+        } ?: return Float.NaN
+        val digitalLimit = characteristics.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 1f
+        val limit = if (supportsCompositionZoomRatio(characteristics)) {
+            minOf(digitalLimit, characteristics.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)!!.upper)
+        } else digitalLimit
+        return if (limit.isFinite() && limit >= 1f) limit else Float.NaN
+    }
+
+    private fun supportsCompositionZoomRatio(characteristics: CameraCharacteristics?): Boolean =
+        Build.VERSION.SDK_INT >= 30 && characteristics != null &&
+            characteristics.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE) != null &&
+            characteristics.availableCaptureRequestKeys?.contains(CaptureRequest.CONTROL_ZOOM_RATIO) == true &&
+            characteristics.availableCaptureResultKeys?.contains(CaptureResult.CONTROL_ZOOM_RATIO) == true
+
+    /** Main thread. NaN means the target or camera capability is unavailable. */
+    @androidx.annotation.MainThread
+    internal fun clampCompositionZoomEquiv(target: Float): Float {
+        if (!target.isFinite()) return Float.NaN
+        val lens = selectZoomLens(target, enabledZoomLenses()) ?: return Float.NaN
+        val limit = try {
+            zoomLimit(lens)
+        } catch (_: CameraAccessException) {
+            return Float.NaN
+        } catch (_: IllegalArgumentException) {
+            return Float.NaN
+        }
+        if (!limit.isFinite()) return Float.NaN
+        val ratio = (target / lens.equivMm).coerceIn(1f, limit)
+        if (lens.id == currentLensId && kotlin.math.abs(ratio - zoomRatio) < 0.01f) {
+            return lens.equivMm * zoomRatio
+        }
+        return lens.equivMm * ratio
     }
 
     /**
@@ -702,28 +938,30 @@ class CameraController(private val context: Context, private val render: RenderC
      * （选法与 setFocal 一致），zoomRatio 按目标镜头归一（参考 PhotonCamera）。
      */
     fun setZoomEquiv(targetEquiv: Float) {
+        if (!targetEquiv.isFinite()) return
         if (backLenses.size < 2) {
             backLenses = LensDiscovery.discoverBackLenses(
                 context.getSystemService(Context.CAMERA_SERVICE) as CameraManager,
                 context.getSharedPreferences("filmkit", 0),
             )
         }
-        val pool = enabledLenses().ifEmpty { backLenses }
-        if (pool.isEmpty()) return
+        val pool = enabledZoomLenses()
         // 画质优先：光学镜头可覆盖即选（选法与 setFocal 一致），不做数码延展；
         // 仅在切换点 ±3% 迟滞带内保持当前镜头（zoomRatio 顶到边界），
         // 避免拖动在切换点附近抖动时反复重开会话；出带立即切到光学镜头
-        val cur = backLenses.getOrNull(activeLensIdx)?.takeIf { pool.contains(it) }
-        var lens = pool.filter { it.equivMm <= targetEquiv * 1.05f }.maxByOrNull { it.equivMm }
-            ?: pool.minByOrNull { it.equivMm }
-            ?: return
-        if (cur != null && lens.id != cur.id) {
-            val sp = maxOf(cur.equivMm, lens.equivMm) / 1.05f
-            if (targetEquiv >= sp * 0.97f && targetEquiv <= sp * 1.03f) lens = cur
-        }
+        val lens = selectZoomLens(targetEquiv, pool) ?: return
         val idx = backLenses.indexOf(lens)
-        val newRatio = (targetEquiv / lens.equivMm).coerceIn(1f, maxZoom)
+        val limit = try {
+            zoomLimit(lens)
+        } catch (_: CameraAccessException) {
+            return
+        } catch (_: IllegalArgumentException) {
+            return
+        }
+        if (!limit.isFinite()) return
+        val newRatio = (targetEquiv / lens.equivMm).coerceIn(1f, limit)
         if (idx != activeLensIdx) {
+            compositionViewEpoch.incrementAndGet()
             zoomRatio = newRatio
             activeLensIdx = idx
             started = false
@@ -734,6 +972,7 @@ class CameraController(private val context: Context, private val render: RenderC
                     "lensEquiv" to "%.0f".format(lens.equivMm), "zoom" to "%.2f".format(newRatio)),
             )
         } else if (Math.abs(newRatio - zoomRatio) >= 0.01f) {
+            compositionViewEpoch.incrementAndGet()
             zoomRatio = newRatio
             rebuildRepeating()
         }
@@ -905,6 +1144,311 @@ class CameraController(private val context: Context, private val render: RenderC
         rebuildRepeating()
     }
 
+    // These queues and the preview state are confined to FilmRender. A RAW
+    // image from a shared reader is classified by its capture result timestamp.
+    private class RawPreviewRequest(val epoch: Long)
+    private val sharedRawResults = LinkedHashMap<Long, Pair<TotalCaptureResult, RawPreviewRequest?>>()
+    private val sharedRawImages = LinkedHashMap<Long, Image>()
+    private var rawPreviewReader: ImageReader? = null
+    private var rawPreviewSize: Size? = null
+    private var sharedRawSession = false
+    private var rawPreviewRequested = false
+    private var rawPreviewFailed = false
+    private var rawPreviewVisible = false
+    private var rawPreviewPosted = false
+    private var rawPreviewRecipe: CameraRenderCapture? = null
+    private var pendingRawPreview: Pair<Image, TotalCaptureResult>? = null
+    private var rawPreviewEpoch = 0L
+    private val rawPreviewRecipeGeneration = java.util.concurrent.atomic.AtomicLong(0)
+    private var rawPreviewSlowFrames = 0
+    private var rawPreviewPresentedFrames = 0
+    private var lastRawPreviewFrameMs = 0L
+    private var lastRawPreviewPresentMs = 0L
+    private var lastRawPreviewSensorNs = 0L
+    private val rawPreviewIntervalsNs = LongArray(8)
+    private var rawPreviewIntervalCount = 0
+    private val maxRawPreviewFrameMs = 100L
+    private val drawPendingRawPreview = Runnable {
+        rawPreviewPosted = false
+        val latest = pendingRawPreview ?: return@Runnable
+        pendingRawPreview = null
+        renderRawPreview(latest.first, latest.second)
+    }
+    private val rawPreviewWatchdog = object : Runnable {
+        override fun run() {
+            if (!rawPreviewRequested) return
+            val now = SystemClock.elapsedRealtime()
+            if (capturing || rendersInFlight.get() != 0) {
+                discardPendingRawPreview()
+                lastRawPreviewFrameMs = now
+                lastRawPreviewPresentMs = 0L
+                rawPreviewVisible = false
+            } else if (now - lastRawPreviewFrameMs > 2_000L) {
+                failRawPreview("RAW frame timeout")
+            } else if (rawPreviewVisible && now - lastRawPreviewPresentMs > 500L) {
+                failRawPreview("display stalled")
+            }
+            if (rawPreviewRequested) render.postDelayed(this, maxRawPreviewFrameMs)
+        }
+    }
+
+    private fun resetRawPreview() {
+        render.removeCallbacks(rawPreviewWatchdog)
+        render.removeCallbacks(drawPendingRawPreview)
+        rawPreviewPosted = false
+        discardPendingRawPreview()
+        sharedRawImages.values.forEach { it.close() }
+        sharedRawImages.clear()
+        sharedRawResults.clear()
+        rawPreviewReader?.close()
+        rawPreviewReader = null
+        rawPreviewRecipe = null
+        sharedRawSession = false
+        rawPreviewRequested = false
+        rawPreviewFailed = false
+        rawPreviewVisible = false
+        rawPreviewEpoch++
+    }
+
+    private fun dispatchSharedRaw(image: Image, result: TotalCaptureResult, preview: RawPreviewRequest?) {
+        when {
+            preview == null -> {
+                if (burstActive) {
+                    val slot = burstResults.indexOfFirst { it === result }
+                    if (slot < 0) image.close() else consumeStillRawImage(image, slot)
+                } else if (result === pendingResult) {
+                    consumeStillRawImage(image)
+                } else {
+                    image.close()
+                }
+            }
+            preview.epoch == rawPreviewEpoch -> consumeRawPreview(image, result)
+            else -> image.close()
+        }
+    }
+
+    private fun matchSharedRawResult(result: TotalCaptureResult, preview: RawPreviewRequest?) {
+        val timestamp = result.get(CaptureResult.SENSOR_TIMESTAMP) ?: return
+        val image = sharedRawImages.remove(timestamp)
+        if (image != null) dispatchSharedRaw(image, result, preview)
+        else {
+            sharedRawResults[timestamp] = result to preview
+            if (sharedRawResults.size > 16) sharedRawResults.remove(sharedRawResults.keys.first())
+        }
+    }
+
+    private fun acceptSharedRawImage(image: Image) {
+        if (capturing) discardPendingRawPreview()
+        val timestamp = image.timestamp
+        val matched = sharedRawResults.remove(timestamp)
+        if (matched != null) dispatchSharedRaw(image, matched.first, matched.second)
+        else {
+            // Leave a reader slot available even while the burst retains its reference frame.
+            val unclassifiedLimit = if (pendingRawPreview == null) 2 else 1
+            if (sharedRawImages.size >= unclassifiedLimit) {
+                sharedRawImages.remove(sharedRawImages.keys.first())?.close()
+            }
+            sharedRawImages.put(timestamp, image)?.close()
+        }
+    }
+
+    private fun consumeStillRawImage(img: Image, slot: Int = burstImageCount) {
+        if (burstActive) {
+            if (slot !in 0 until MFNR_FRAMES || burstImages[slot] != null || burstBuffers[slot] != null) {
+                img.close()
+                return
+            }
+            burstImageCount++
+            if (slot == 0) {
+                burstImages[0] = img
+                burstStrides[0] = img.planes[0].rowStride / 2
+            } else {
+                copyRawAndClose(img, slot)
+            }
+            tryProcessBurst()
+        } else {
+            pendingRawImage?.close()
+            pendingRawImage = img
+            rawImageAtMs = android.os.SystemClock.elapsedRealtime()
+            tryProcessRaw()
+        }
+    }
+
+    private fun createRawPreviewReader(size: Size): ImageReader? {
+        return try {
+            ImageReader.newInstance(size.width, size.height, ImageFormat.RAW_SENSOR, 4).apply {
+                setOnImageAvailableListener({ reader ->
+                    if (reader === rawPreviewReader) {
+                        reader.acquireLatestImage()?.let(::acceptSharedRawImage)
+                    }
+                }, render.looper?.let { android.os.Handler(it) })
+            }
+        } catch (e: RuntimeException) {
+            rawPreviewFailed = true
+            EngineBridge.nativeAppendLog(
+                EngineBridge.LEVEL_WARN, "camera", "spektrafilm.preview_fallback",
+                kv("reason" to "RAW reader", "error" to e.toString(), "lens" to currentLensId),
+            )
+            null
+        }
+    }
+
+    private fun updateRawPreviewRequest(spectral: Boolean) {
+        if (spectral && !capturing && !fillTest && !rawPreviewFailed &&
+            rawReader == null && rawPreviewReader == null && session != null) {
+            val device = camera ?: return
+            val size = rawPreviewSize ?: return
+            rawPreviewReader = createRawPreviewReader(size) ?: return
+            session = null
+            createSession(device)
+            return
+        }
+        val want = spectral && (rawReader != null || rawPreviewReader != null) && !rawPreviewFailed
+        if (session == null || want == rawPreviewRequested) return
+        rawPreviewRequested = want
+        if (!want) {
+            discardPendingRawPreview()
+            rawPreviewRecipe = null
+        }
+        rawPreviewVisible = false
+        rawPreviewSlowFrames = 0
+        rawPreviewPresentedFrames = 0
+        rawPreviewEpoch++
+        lastRawPreviewPresentMs = 0L
+        lastRawPreviewSensorNs = 0L
+        rawPreviewIntervalCount = 0
+        lastRawPreviewFrameMs = android.os.SystemClock.elapsedRealtime()
+        if (want) {
+            sharedRawSession = rawReader != null
+            render.postDelayed(rawPreviewWatchdog, maxRawPreviewFrameMs)
+        } else {
+            render.removeCallbacks(rawPreviewWatchdog)
+        }
+        lastApplied = ""
+        rebuildRepeating()
+    }
+
+    private fun failRawPreview(reason: String) {
+        if (!rawPreviewRequested) return
+        rawPreviewFailed = true
+        EngineBridge.nativeAppendLog(
+            EngineBridge.LEVEL_WARN, "camera", "spektrafilm.preview_fallback",
+            kv(
+                "reason" to reason,
+                "lens" to camera?.id,
+                "rawIntervalsNs" to rawPreviewIntervalsNs.take(rawPreviewIntervalCount).joinToString(","),
+            ),
+        )
+        updateRawPreviewRequest(false)
+    }
+
+    private fun discardPendingRawPreview() {
+        pendingRawPreview?.first?.close()
+        pendingRawPreview = null
+    }
+
+    private fun consumeRawPreview(image: Image, result: TotalCaptureResult) {
+        if (!rawPreviewRequested || capturing || rendersInFlight.get() != 0) {
+            image.close()
+            discardPendingRawPreview()
+            return
+        }
+        lastRawPreviewFrameMs = SystemClock.elapsedRealtime()
+        val sensorNs = image.timestamp
+        val previousSensorNs = lastRawPreviewSensorNs
+        if (sensorNs <= previousSensorNs) {
+            image.close()
+            return
+        }
+        lastRawPreviewSensorNs = sensorNs
+        if (previousSensorNs > 0L && rawPreviewIntervalCount < rawPreviewIntervalsNs.size) {
+            rawPreviewIntervalsNs[rawPreviewIntervalCount++] = sensorNs - previousSensorNs
+            if (rawPreviewIntervalCount == rawPreviewIntervalsNs.size) {
+                EngineBridge.nativeAppendLog(
+                    EngineBridge.LEVEL_INFO, "camera", "spektrafilm.preview_raw_cadence",
+                    kv("lens" to camera?.id, "intervalsNs" to rawPreviewIntervalsNs.joinToString(",")),
+                )
+            }
+        }
+        discardPendingRawPreview()
+        pendingRawPreview = image to result
+        if (rawPreviewPosted) return
+        rawPreviewPosted = render.tryPost(drawPendingRawPreview)
+        if (!rawPreviewPosted) discardPendingRawPreview()
+    }
+
+    fun onRawPreviewRecipeChanged() {
+        rawPreviewRecipeGeneration.incrementAndGet()
+        render.post {
+            discardPendingRawPreview()
+            rawPreviewVisible = false
+            lastRawPreviewPresentMs = 0L
+            rawPreviewSlowFrames = 0
+        }
+    }
+
+    private fun renderRawPreview(image: Image, result: TotalCaptureResult) {
+        image.use { img ->
+            if (!rawPreviewRequested || capturing || rendersInFlight.get() != 0) return
+            val startedNs = SystemClock.elapsedRealtimeNanos()
+            val film = engineScopedForCapture(filmParams)
+            if (!EngineScope.usesRawProfile(film[98].toInt())) {
+                updateRawPreviewRequest(false)
+                return
+            }
+            val generation = rawPreviewRecipeGeneration.get()
+            val selection = presetCapture
+            val slot = film[98].toInt()
+            val cached = rawPreviewRecipe?.takeIf { CameraRenderAssets.matches(it, slot, selection, appPrefs) }
+            val recipe = try {
+                cached ?: CameraRenderAssets.prepare(context, slot, selection, appPrefs)
+                    ?.also { rawPreviewRecipe = it } ?: return
+            } catch (e: Exception) {
+                failRawPreview("recipe: ${e.message}")
+                return
+            }
+            if (generation != rawPreviewRecipeGeneration.get()) return
+            val plane = img.planes[0]
+            val meta = extractRawMeta(result, curCharacteristics, preview = true)
+            val boundRecipe = try { recipe.withFrame(meta) } catch (e: Exception) {
+                failRawPreview("colour calibration: ${e.message}")
+                return
+            }
+            val mirror = curCharacteristics?.get(CameraCharacteristics.LENS_FACING) ==
+                CameraCharacteristics.LENS_FACING_FRONT
+            val compositionKey = compositionTransformKey()
+            val ok = EngineBridge.nativePresentRawPreview(
+                plane.buffer, img.width, img.height, plane.rowStride / 2, meta.cfa,
+                meta.blackPhase, meta.whiteLevel, meta.neutral, boundRecipe.inputColorMatrix(meta.ccm),
+                meta.lsc, meta.lscCols, meta.lscRows, sensorOrientation / 90, zoomRatio, mirror,
+                film, boundRecipe.profile, boundRecipe.response, boundRecipe.options,
+            )
+            if (!ok) {
+                failRawPreview("render or swap")
+                return
+            }
+            val presentedNs = SystemClock.elapsedRealtimeNanos()
+            val nowMs = presentedNs / 1_000_000L
+            compositionPresentation = CompositionPresentation(compositionKey, nowMs, img.timestamp)
+            val workMs = (presentedNs - startedNs) / 1_000_000L
+            val gapMs = if (lastRawPreviewPresentMs == 0L) 0L else nowMs - lastRawPreviewPresentMs
+            rawPreviewSlowFrames = if (cached != null &&
+                maxOf(workMs, gapMs) > maxRawPreviewFrameMs) rawPreviewSlowFrames + 1 else 0
+            rawPreviewVisible = true
+            lastRawPreviewPresentMs = nowMs
+            val count = ++rawPreviewPresentedFrames
+            if (count == 1 || gapMs == 0L || gapMs > maxRawPreviewFrameMs || count % 30 == 0) {
+                EngineBridge.nativeAppendLog(
+                    EngineBridge.LEVEL_INFO, "camera", "spektrafilm.preview_present",
+                    kv("lens" to camera?.id, "timestamp" to img.timestamp, "presentedNs" to presentedNs,
+                        "frames" to count, "workMs" to workMs, "gapMs" to gapMs, "source" to "bayer"),
+                )
+            }
+            if (rawPreviewSlowFrames >= 3) failRawPreview("display cadence: ${workMs}ms")
+        }
+    }
+
+    @Synchronized
     private fun rebuildRepeating() {
         val s = session ?: return
         val d = camera ?: return
@@ -919,9 +1463,32 @@ class CameraController(private val context: Context, private val render: RenderC
         try {
             val b = d.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
                 addTarget(out)
+                if (rawPreviewRequested) {
+                    (rawReader ?: rawPreviewReader)?.surface?.let { addTarget(it) }
+                    setTag(RawPreviewRequest(rawPreviewEpoch))
+                    val mapOn = CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE_ON
+                    if (curCharacteristics?.get(CameraCharacteristics.STATISTICS_INFO_AVAILABLE_LENS_SHADING_MAP_MODES)
+                            ?.contains(mapOn) == true) {
+                        set(CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE, mapOn)
+                    }
+                }
                 applyControls(this)
             }
-            s.setRepeatingRequest(b.build(), repeatCb, render.looper?.let { android.os.Handler(it) })
+            val request = b.build()
+            val usesZoomRatio = supportsCompositionZoomRatio(curCharacteristics)
+            val requestedZoom = if (usesZoomRatio) {
+                request.get(CaptureRequest.CONTROL_ZOOM_RATIO) ?: zoomRatio
+            } else {
+                val crop = request.get(CaptureRequest.SCALER_CROP_REGION)
+                if (crop != null && crop.width() > 0 && crop.height() > 0) {
+                    minOf(activeArray.width().toFloat() / crop.width(), activeArray.height().toFloat() / crop.height())
+                } else zoomRatio
+            }
+            compositionRepeatingRequest = CompositionRepeatingRequest(
+                s, request, openGen, requestedZoom, usesZoomRatio, curCharacteristics,
+                android.graphics.Rect(activeArray),
+            )
+            s.setRepeatingRequest(request, repeatCb, render.looper?.let { android.os.Handler(it) })
             EngineBridge.nativeAppendLog(
                 EngineBridge.LEVEL_INFO, "camera", "controls.applied",
                 kv(
@@ -940,6 +1507,8 @@ class CameraController(private val context: Context, private val render: RenderC
             )
         } catch (t: Throwable) {
             lastApplied = "" // 失败允许重试
+            compositionRepeatingRequest = null
+            failRawPreview("repeating request")
             EngineBridge.nativeAppendLog(
                 EngineBridge.LEVEL_ERROR, "camera", "rebuild_repeating_failed",
                 kv("error" to (t.message ?: t.toString())),
@@ -1181,12 +1750,94 @@ class CameraController(private val context: Context, private val render: RenderC
         }
     }
 
+    private fun compositionControlsApplied(control: CompositionRepeatingRequest, result: TotalCaptureResult): Boolean {
+        val request = control.request
+        val characteristics = control.characteristics
+        val fixedFocus = characteristics?.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) == 0f
+        val afMode = request.get(CaptureRequest.CONTROL_AF_MODE)
+        if (!fixedFocus && result.get(CaptureResult.CONTROL_AF_MODE) != afMode) return false
+        if (!fixedFocus && afMode == CaptureRequest.CONTROL_AF_MODE_OFF) {
+            val expected = request.get(CaptureRequest.LENS_FOCUS_DISTANCE) ?: return false
+            val actual = result.get(CaptureResult.LENS_FOCUS_DISTANCE) ?: return false
+            if (!actual.isFinite() || kotlin.math.abs(actual - expected) > maxOf(0.02f, expected * 0.01f)) return false
+        }
+        val aeMode = request.get(CaptureRequest.CONTROL_AE_MODE)
+        if (result.get(CaptureResult.CONTROL_AE_MODE) != aeMode) return false
+        if (aeMode == CaptureRequest.CONTROL_AE_MODE_OFF) {
+            // HAL can clamp and quantize manual controls. Auto AE follows scene brightness.
+            val sensitivity = request.get(CaptureRequest.SENSOR_SENSITIVITY) ?: return false
+            val exposure = request.get(CaptureRequest.SENSOR_EXPOSURE_TIME) ?: return false
+            val expectedSensitivity = characteristics?.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
+                ?.clamp(sensitivity) ?: sensitivity
+            val expectedExposure = characteristics?.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
+                ?.clamp(exposure) ?: exposure
+            val actualSensitivity = result.get(CaptureResult.SENSOR_SENSITIVITY) ?: return false
+            val actualExposure = result.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: return false
+            if (kotlin.math.abs(actualSensitivity.toLong() - expectedSensitivity) > maxOf(1L, expectedSensitivity / 50L) ||
+                kotlin.math.abs(actualExposure - expectedExposure) > maxOf(100_000L, expectedExposure / 100L)
+            ) return false
+        } else {
+            val expectedLock = request.get(CaptureRequest.CONTROL_AE_LOCK) == true
+            val actualLock = result.get(CaptureResult.CONTROL_AE_LOCK)
+            if (expectedLock && actualLock != true || !expectedLock && actualLock == true) return false
+        }
+        return true
+    }
+
+    private fun recordCompositionMetadata(
+        session: CameraCaptureSession,
+        request: CaptureRequest,
+        result: TotalCaptureResult,
+    ) {
+        val control = compositionRepeatingRequest ?: return
+        if (control.session !== session || control.request !== request || control.openGeneration != openGen) return
+        val sensorTimestamp = result.get(CaptureResult.SENSOR_TIMESTAMP) ?: return
+        val previous = compositionMetadata?.takeIf { it.control === control }
+        if (sensorTimestamp <= 0L || sensorTimestamp <= (previous?.sensorTimestampNs ?: 0L)) return
+        val actualZoom = if (control.usesZoomRatio && Build.VERSION.SDK_INT >= 30) {
+            result.get(CaptureResult.CONTROL_ZOOM_RATIO) ?: Float.NaN
+        } else {
+            val crop = result.get(CaptureResult.SCALER_CROP_REGION)
+            val array = control.activeArray
+            if (crop != null && crop.width() > 0 && crop.height() > 0) {
+                minOf(array.width().toFloat() / crop.width(), array.height().toFloat() / crop.height())
+            } else Float.NaN
+        }
+        val zoomAppliedAt = if (compositionZoomMatches(actualZoom, control.zoomRatio)) {
+            previous?.zoomAppliedAtNs?.takeIf { it > 0L } ?: sensorTimestamp
+        } else 0L
+        val controlsAppliedAt = if (compositionControlsApplied(control, result)) {
+            previous?.controlsAppliedAtNs?.takeIf { it > 0L } ?: sensorTimestamp
+        } else 0L
+        if (compositionRepeatingRequest !== control || control.openGeneration != openGen) return
+        compositionMetadata = CompositionMetadata(
+            control = control,
+            sensorTimestampNs = sensorTimestamp,
+            receivedAtMs = SystemClock.elapsedRealtime(),
+            afState = result.get(CaptureResult.CONTROL_AF_STATE),
+            aeState = result.get(CaptureResult.CONTROL_AE_STATE),
+            afMode = result.get(CaptureResult.CONTROL_AF_MODE),
+            aeMode = result.get(CaptureResult.CONTROL_AE_MODE),
+            lensState = result.get(CaptureResult.LENS_STATE),
+            focusDistance = result.get(CaptureResult.LENS_FOCUS_DISTANCE),
+            sensitivity = result.get(CaptureResult.SENSOR_SENSITIVITY),
+            exposureTimeNs = result.get(CaptureResult.SENSOR_EXPOSURE_TIME),
+            aeLocked = result.get(CaptureResult.CONTROL_AE_LOCK),
+            zoomRatio = actualZoom,
+            zoomAppliedAtNs = zoomAppliedAt,
+            controlsAppliedAtNs = controlsAppliedAt,
+        )
+    }
+
     private val repeatCb = object : CameraCaptureSession.CaptureCallback() {
         override fun onCaptureCompleted(
             session: CameraCaptureSession,
             request: CaptureRequest,
             result: android.hardware.camera2.TotalCaptureResult,
         ) {
+            if (session !== this@CameraController.session) return
+            recordCompositionMetadata(session, request, result)
+            (request.tag as? RawPreviewRequest)?.let { matchSharedRawResult(result, it) }
             result.get(CaptureResult.SENSOR_SENSITIVITY)?.let { liveIso = it }
             result.get(CaptureResult.SENSOR_EXPOSURE_TIME)?.let { liveExposureNs = it }
             result.get(CaptureResult.LENS_FOCUS_DISTANCE)?.let { if (it > 0f) liveFocusDiopter = it }
@@ -1309,10 +1960,10 @@ class CameraController(private val context: Context, private val render: RenderC
         if (mr != null) b.set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(mr))
         else b.set(CaptureRequest.CONTROL_AE_REGIONS, null)
         if (!manualExposure) b.set(CaptureRequest.CONTROL_AE_LOCK, aeLocked)
-        if (Build.VERSION.SDK_INT >= 30) {
+        if (supportsCompositionZoomRatio(curCharacteristics) && Build.VERSION.SDK_INT >= 30) {
             b.set(CaptureRequest.CONTROL_ZOOM_RATIO, zoomRatio)
         } else {
-            // ponytail: API<30 用 crop region 近似变焦，M3 视兼容矩阵需要再精化
+            // Crop-region zoom also covers devices without zoom-ratio support.
             val r = activeArray
             val w = (r.width() / zoomRatio).toInt()
             val hgt = (r.height() / zoomRatio).toInt()
@@ -1351,6 +2002,7 @@ class CameraController(private val context: Context, private val render: RenderC
         camera = null
         session = null
         render.post {
+            resetRawPreview()
             try { ses?.stopRepeating() } catch (_: Throwable) {}
             cam?.close()
         }
@@ -1381,7 +2033,12 @@ class CameraController(private val context: Context, private val render: RenderC
      *   刚写进 `filmParams` 的紧黑位冲回默认值（0.12.89 真机 3/4 张因此跑错影调）。
      *   预设不含黑白点时传 null（走 prefs）。
      */
-    fun setFilmParams(p: DoubleArray, evOffset: Double, presetFilmicEv: Pair<Double, Double>? = null) {
+    internal fun setFilmParams(
+        p: DoubleArray,
+        evOffset: Double,
+        presetFilmicEv: Pair<Double, Double>? = null,
+        capture: CameraPresetCapture = CameraPresetCapture(),
+    ) {
         // E4-1 长度兜底（契约第四处，ADR-1）：短于 kCount 的数组**拒绝并记日志**，
         // 不抛异常 —— 本函数由预设切换（CameraScreen）直接调用，抛异常 = 相机页崩溃；
         // 保持旧参数只是"这次预设没生效"，可恢复（用户红线：失败不以丢照片为代价）。
@@ -1400,6 +2057,9 @@ class CameraController(private val context: Context, private val render: RenderC
         this.presetFilmicEv = presetFilmicEv
         rangeApplyInited = false // 下一次 applyFilmicRangePrefs 用预设值（而非 prefs）
         filmParams = p
+        val spectralChanged = presetCapture.spectral != capture.spectral || presetCapture.digital != capture.digital
+        presetCapture = capture
+        if (spectralChanged) onRawPreviewRecipeChanged()
         // [0] = 基准曝光 + 用户 EV + 预设偏移：预设基线里是 0，换数组后必须回填，否则初始化
         // 序列会把曝光静默清零（v0.7.8 教训）。applyBaseEvPref 先把 prefs 的基准值灌进
         // baseEvPref，再统一写入（v0.8.1 起含基准偏置；U-7 起含预设偏移）。
@@ -1453,6 +2113,7 @@ class CameraController(private val context: Context, private val render: RenderC
     }
 
     private val appPrefs by lazy { context.getSharedPreferences("filmkit", 0) }
+    @Volatile private var presetCapture = CameraPresetCapture()
 
     /**
      * 拍照链的引擎档位（设置页三档，prefs `engine_override`）：[ENGINE_OVERRIDE_FOLLOW_PRESET]
@@ -1472,7 +2133,9 @@ class CameraController(private val context: Context, private val render: RenderC
 
     private fun engineScopedForCapture(p: DoubleArray): DoubleArray {
         val scoped = engineScoped(p, captureEngineOverride())
-        compositionPreviewOnly = scoped.getOrElse(98) { 1.0 }.toInt() == EngineScope.SPEKTRAFILM_SLOT
+        val slot = scoped.getOrElse(98) { 1.0 }.toInt()
+        spektrafilmSelected = slot == EngineScope.SPEKTRAFILM_SLOT
+        digitalCameraSelected = slot == EngineScope.DIGITAL_SLOT
         return scoped
     }
 
@@ -2175,6 +2838,7 @@ class CameraController(private val context: Context, private val render: RenderC
     fun updateOrientationStep(step: Int) {
         val s = ((step % 4) + 4) % 4
         if (s == orientationStep) return // OrientationEventListener 高频回调：只记变化
+        compositionViewEpoch.incrementAndGet()
         orientationStep = s
         EngineBridge.nativeAppendLog(
             EngineBridge.LEVEL_INFO, "camera", "orientation.set",
@@ -2245,10 +2909,12 @@ class CameraController(private val context: Context, private val render: RenderC
     fun capture() {
         val s = session ?: return
         val selected = engineScopedForCapture(filmParams)
-        val spectral = selected.getOrElse(98) { 1.0 }.toInt() == EngineScope.SPEKTRAFILM_SLOT
+        val slot = selected.getOrElse(98) { 1.0 }.toInt()
+        val spectral = EngineScope.usesRawProfile(slot)
+        val engineName = EngineScope.engineName(slot)
         if (spectral) {
             val reason = when {
-                !rawMode -> "Spektrafilm 验证版仅支持 RAW 采集，请切换到 M 档"
+                !rawMode -> "$engineName 仅支持 RAW 采集，请切换到 M 档"
                 else -> null
             }
             if (reason != null) {
@@ -2289,21 +2955,27 @@ class CameraController(private val context: Context, private val render: RenderC
             )
             return
         }
+        val captureOptions = presetCapture
         val recipe = try {
-            if (spectral) SpektrafilmAssets.prepare(context, SpektrafilmSettings.read(appPrefs)) else null
+            CameraRenderAssets.prepare(
+                context, slot, captureOptions, appPrefs,
+                useVulkan = appPrefs.getBoolean(SPEKTRAFILM_VULKAN_PREF, false),
+            )
         } catch (e: Exception) {
-            captureNotice("Spektrafilm 配置加载失败")
+            captureNotice("$engineName 配置加载失败")
             EngineBridge.nativeAppendLog(EngineBridge.LEVEL_ERROR, "camera", "spektrafilm.capture_blocked",
                 kv("error" to e.toString()))
             return
         }
         captureFilm = selected.copyOf()
         captureSpectral = recipe
-        captureHdr = hdrEnabled()
+        captureHdr = captureOptions.hdrOf(appPrefs)
+        compositionViewEpoch.incrementAndGet()
         capturing = true
         EngineBridge.nativeAppendLog(
             EngineBridge.LEVEL_INFO, "camera", "capture.begin",
-            kv("monoMs" to android.os.SystemClock.elapsedRealtime()),
+            kv("monoMs" to android.os.SystemClock.elapsedRealtime(),
+                "recipe" to recipe?.profileId, "hdr" to captureHdr),
         )
         // CameraScreen animates its PixelCopy snapshot, not the live producer.
         // Keep consuming preview buffers throughout acquisition and rendering.
@@ -2332,7 +3004,7 @@ class CameraController(private val context: Context, private val render: RenderC
                 // MFNR（v0.9.0）：三档 prefs mfnr（0 关 / 1 自动暗光 / 2 强制），
                 // 触发时 4 帧同参 captureBurst（HDR+：恒曝光使对齐鲁棒）。
                 val prefs = context.getSharedPreferences("filmkit", 0)
-                val mode = prefs.getInt("mfnr", 1)
+                val mode = captureOptions.mfnrOf(prefs)
                 val demosaic = prefs.getInt("demosaic_algo", -1)
             .let { if (it in 0..2) it else if (prefs.getBoolean("demosaic_quality", true)) 1 else 0 }
                 val trigger = mfnrShouldTrigger(
@@ -2963,6 +3635,7 @@ class CameraController(private val context: Context, private val render: RenderC
             camera?.close()
             camera = null
             session = null
+            resetRawPreview()
             stillReader?.close()
             stillReader = null
             rawReader = null
@@ -2984,9 +3657,9 @@ class CameraController(private val context: Context, private val render: RenderC
         // 在飞的合成照常跑完并落盘 —— 相机页退出不该以照片为代价。
     }
 
-    private fun usesSpectralStill(): Boolean = rawMode && EngineScope.effectiveEngineSlot(
+    private fun usesSpectralStill(): Boolean = rawMode && EngineScope.usesRawProfile(EngineScope.effectiveEngineSlot(
         filmParams[98].toInt(), captureEngineOverride(),
-    ) == EngineScope.SPEKTRAFILM_SLOT
+    ))
 
     /** Delayed prewarm for the optional legacy still thread. Spectral starts after first preview. */
     fun warmupStillEngine() {
@@ -3211,34 +3884,16 @@ class CameraController(private val context: Context, private val render: RenderC
                     // burst 期间 acquireLatestImage 的"丢旧帧"语义会吃掉 4 帧中的
                     // 3 帧 —— 必须按队列逐帧 acquireNextImage
                     val img =
-                        if (burstActive) r.acquireNextImage() else r.acquireLatestImage()
+                        if (burstActive || sharedRawSession) r.acquireNextImage() else r.acquireLatestImage()
                         ?: return@setOnImageAvailableListener
                     if (img.format == ImageFormat.RAW_SENSOR) {
-                        if (burstActive) {
-                            if (burstImageCount < MFNR_FRAMES) {
-                                val idx = burstImageCount++
-                                if (idx == 0) {
-                                    // 帧 0 保留 Image（参考帧 = 长帧，DngCreator 只吃 Image）
-                                    burstImages[0] = img
-                                    burstStrides[0] = img.planes[0].rowStride / 2
-                                } else {
-                                    copyRawAndClose(img, idx)
-                                }
-                                tryProcessBurst()
-                            } else {
-                                runCatching { img.close() }  // 溢出帧（正常不发生）
-                            }
-                        } else {
-                            pendingRawImage?.close()
-                            pendingRawImage = img
-                            rawImageAtMs = android.os.SystemClock.elapsedRealtime()
-                            tryProcessRaw()
-                        }
+                        if (sharedRawSession) acceptSharedRawImage(img)
+                        else consumeStillRawImage(img)
                     } else {
                         submitStill(img)
                     }
                     } finally {
-                        EngineBridge.nativeAppendLog(
+                        if (!sharedRawSession || capturing) EngineBridge.nativeAppendLog(
                             EngineBridge.LEVEL_INFO, "camera", "raw.callback",
                             kv("ms" to (android.os.SystemClock.elapsedRealtimeNanos() - callbackNs) / 1e6),
                         )
@@ -3247,6 +3902,16 @@ class CameraController(private val context: Context, private val render: RenderC
             }
         }
         if (rawMode) rawReader = stillReader
+        val previewRatio = previewSize.width.toDouble() / previewSize.height
+        rawPreviewSize = rawSizes.lastOrNull { size ->
+            // Prefer the smallest native RAW matching the viewfinder aspect ratio.
+            kotlin.math.abs(size.width.toDouble() / size.height - previewRatio) < 0.02
+        }
+        if (!rawMode && EngineScope.usesRawProfile(EngineScope.effectiveEngineSlot(
+                filmParams[98].toInt(), captureEngineOverride(),
+            ))) {
+            rawPreviewReader = rawPreviewSize?.let(::createRawPreviewReader)
+        }
 
         // OES 纹理与 SurfaceTexture 跨镜头复用（渲染端纹理不变，新首帧一到即恢复画面）
         val st = surfaceTexture ?: run {
@@ -3259,9 +3924,11 @@ class CameraController(private val context: Context, private val render: RenderC
             }
             SurfaceTexture(texId).apply {
                 setOnFrameAvailableListener({ texture ->
+                    var compositionKey: String? = null
                     render.frameAvailable(
                         texture, previewSize.width, previewSize.height, 0,
                         film = {
+                            compositionKey = compositionTransformKey()
                             if (!firstFrameLogged) {
                                 firstFrameLogged = true
                                 EngineBridge.nativeAppendLog(
@@ -3280,7 +3947,21 @@ class CameraController(private val context: Context, private val render: RenderC
                             applyLutStrengthPref()
                             // STMatrix contains the sensor transform; preview rotation stays 0.
                             engineScopedForCapture(filmParams)
-                        }, fillTest = fillTest,
+                        }, fillTest = fillTest, showOriginal = {
+                            updateRawPreviewRequest(
+                                !fillTest && EngineScope.usesRawProfile(EngineScope.effectiveEngineSlot(
+                                    filmParams[98].toInt(), captureEngineOverride(),
+                                )),
+                            )
+                            !rawPreviewVisible || capturing
+                        },
+                        onPresented = {
+                            compositionKey?.let {
+                                compositionPresentation = CompositionPresentation(
+                                    it, SystemClock.elapsedRealtime(), texture.timestamp,
+                                )
+                            }
+                        },
                     )
                 }, render.frameCallbackHandler)
             }
@@ -3328,16 +4009,25 @@ class CameraController(private val context: Context, private val render: RenderC
     private fun createSession(d: CameraDevice) {
         val output = previewSurface ?: return
         val stillOutput = stillReader?.surface
-        val outputs = if (stillOutput != null) listOf(output, stillOutput) else listOf(output)
-        d.createCaptureSession(outputs, object : CameraCaptureSession.StateCallback() {
+        val previewRawOutput = rawPreviewReader?.surface
+        val outputs = listOfNotNull(output, stillOutput, previewRawOutput)
+        fun retryWithoutRaw(reason: String): Boolean {
+            if (previewRawOutput == null) return false
+            resetRawPreview()
+            rawPreviewFailed = true
+            EngineBridge.nativeAppendLog(
+                EngineBridge.LEVEL_WARN, "camera", "spektrafilm.preview_fallback",
+                kv("reason" to reason, "lens" to d.id),
+            )
+            createSession(d)
+            return true
+        }
+        val callbacks = object : CameraCaptureSession.StateCallback() {
             override fun onConfigured(s: CameraCaptureSession) {
                 if (!started || camera !== d) return // 已停止或已被更新的打开取代
                 session = s
-                val b = d.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
-                    addTarget(output)
-                    applyControls(this) // M 档控制集（WB/EV/OIS/变焦/对焦区域）
-                }
-                s.setRepeatingRequest(b.build(), repeatCb, render.looper?.let { android.os.Handler(it) })
+                lastApplied = ""
+                rebuildRepeating()
                 EngineBridge.nativeAppendLog(
                     EngineBridge.LEVEL_INFO, "camera", "camera.session_ready",
                     kv(
@@ -3350,6 +4040,11 @@ class CameraController(private val context: Context, private val render: RenderC
                         "sensorOrientation" to sensorOrientation,
                         "ois" to oisSupported,
                         "path" to "surfacetexture+still",
+                        "rawPreviewOutput" to when {
+                            rawReader != null -> "shared:${stillSize.width}x${stillSize.height}"
+                            previewRawOutput != null -> rawPreviewReader?.let { "${it.width}x${it.height}" }
+                            else -> null
+                        },
                         "evRange" to "${evRange.lower}..${evRange.upper}",
                         "evStep" to "%.4f".format(evStep),
                     ),
@@ -3357,11 +4052,20 @@ class CameraController(private val context: Context, private val render: RenderC
             }
 
             override fun onConfigureFailed(s: CameraCaptureSession) {
+                if (!started || camera !== d) return
+                if (retryWithoutRaw("RAW + YUV session unsupported")) return
                 EngineBridge.nativeAppendLog(
                     EngineBridge.LEVEL_ERROR, "camera", "camera.session_failed", "{}",
                 )
             }
-        }, render.looper?.let { android.os.Handler(it) })
+        }
+        try {
+            d.createCaptureSession(outputs, callbacks, render.looper?.let { android.os.Handler(it) })
+        } catch (e: IllegalArgumentException) {
+            if (!retryWithoutRaw("RAW + YUV outputs: ${e.message}")) throw e
+        } catch (e: android.hardware.camera2.CameraAccessException) {
+            if (!retryWithoutRaw("RAW + YUV access: ${e.reason}")) throw e
+        }
     }
 
     private fun rotation(): Int = (sensorOrientation / 90) % 4
@@ -3378,16 +4082,6 @@ class CameraController(private val context: Context, private val render: RenderC
      * ⚠ [tenBit] 必须是**下发点冻结的局部值**（由调用方传参），不许在这里读成员 —— 见
      * [tenBitForCapture] 的注释。
      */
-    /**
-     * 本张是否尝试 HDR 交付（prefs `hdr_gainmap`，默认关）。
-     *
-     * 每张都读 prefs 而不是缓存成成员：设置页改动要**下一张立即生效**，
-     * 且拍照回调在 1~4s 后才跑，缓存值会与用户当时看到的不一致。
-     */
-    private fun hdrEnabled(): Boolean = runCatching {
-        context.getSharedPreferences("filmkit", 0).getBoolean("hdr_gainmap", false)
-    }.getOrDefault(false)
-
     /**
      * 在**渲染线程**读回本张的 gainmap（HDR 开启时）。失败返回 null ⇒ 该张回落普通 JPEG。
      *
@@ -3649,6 +4343,7 @@ class CameraController(private val context: Context, private val render: RenderC
             request: CaptureRequest,
             result: android.hardware.camera2.TotalCaptureResult,
         ) {
+            if (session !== this@CameraController.session) return
             if (burstActive) {
                 // burst：按回调序入桶（同 looper 串行保证与提交顺序一致）
                 if (burstResultCount < MFNR_FRAMES) {
@@ -3697,6 +4392,7 @@ class CameraController(private val context: Context, private val render: RenderC
                 pendingResult = result
                 tryProcessRaw()
             }
+            if (sharedRawSession) matchSharedRawResult(result, preview = null)
         }
     }
 
@@ -3782,15 +4478,25 @@ class CameraController(private val context: Context, private val render: RenderC
         // 这才是真正下发的值）；本函数在渲染线程上，与 filmParams 的写同线程，无竞态
         // 阶段 3：快照与下发必须是**同一份**数组（归零后）—— 否则快照记的是没生效的值
         val film = acceptedCaptureFilm()
-        val spectral = captureSpectral
+        val spectral = try { captureSpectral?.withFrame(meta) } catch (e: Exception) {
+            captureNotice("徕卡色彩标定缺失，未生成照片")
+            EngineBridge.nativeAppendLog(EngineBridge.LEVEL_ERROR, "camera", "digital.calibration_failed",
+                kv("error" to e.toString()))
+            capturing = false
+            capturePhase = 0
+            releasePreviewScaleGuard()
+            return
+        }
         val snap = snapshotOf(film, spectral)
+        // Freeze once for the initial submit and any asynchronous fallback.
+        val rotation = stillRot
         // 拍照线程路由（v0.10.93，prefs still_thread）：非阻塞判断 ready（本函数
         // 在渲染线程上，绝不干等）；预热在 capture() 入口 startAsync。
         val useStill = (prefs.getBoolean("still_thread", false) ||
-            film[98].toInt() == EngineScope.SPEKTRAFILM_SLOT) && StillRenderClient.ready
+            EngineScope.usesRawProfile(film[98].toInt())) && StillRenderClient.ready
         if (useStill) {
             StillRenderClient.submitRawBuf(
-                rawBuf, rawW, rawH, rawStridePx, meta, stillRot, film,
+                rawBuf, rawW, rawH, rawStridePx, meta, rotation, film,
                 demosaic, noiseStrength, nnDn, tenBit = tenBit, spectral = spectral,
             ) { bytes, w, h ->
                 if (bytes != null) {
@@ -3803,14 +4509,14 @@ class CameraController(private val context: Context, private val render: RenderC
                     )
                     EngineBridge.nativeFlushLogs()
                     render.submitRawBuf(
-                        rawBuf, rawW, rawH, rawStridePx, meta, stillRot,
+                        rawBuf, rawW, rawH, rawStridePx, meta, rotation,
                         film, demosaic, noiseStrength, nnDn, tenBit = tenBit, spectral = spectral,
                     ) { b2, w2, h2 -> finishStillCapture(b2, w2, h2, snap, tenBit, zoom) }
                 }
             }
         } else {
             render.submitRawBuf(
-                rawBuf, rawW, rawH, rawStridePx, meta, stillRot, film,
+                rawBuf, rawW, rawH, rawStridePx, meta, rotation, film,
                 demosaic, noiseStrength, nnDn, tenBit = tenBit, spectral = spectral,
             ) { bytes, w, h -> finishStillCapture(bytes, w, h, snap, tenBit, zoom) }
         }
@@ -3885,11 +4591,18 @@ class CameraController(private val context: Context, private val render: RenderC
     }
 
     private fun logIszProbe(cid: String, c: CameraCharacteristics) {
-        val rawSizes = runCatching {
-            c.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
-                ?.getOutputSizes(ImageFormat.RAW_SENSOR)
-                ?.joinToString(",") { "${it.width}x${it.height}" }
-        }.getOrNull() ?: "none"
+        val streamMap = c.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+        val rawOptions = runCatching { streamMap?.getOutputSizes(ImageFormat.RAW_SENSOR) }.getOrNull()
+        val rawSizes = rawOptions?.joinToString(",") { "${it.width}x${it.height}" } ?: "none"
+        val rawTiming = rawOptions?.joinToString(",") { size ->
+            val minNs = runCatching {
+                streamMap?.getOutputMinFrameDuration(ImageFormat.RAW_SENSOR, size)
+            }.getOrNull()
+            val stallNs = runCatching {
+                streamMap?.getOutputStallDuration(ImageFormat.RAW_SENSOR, size)
+            }.getOrNull()
+            "${size.width}x${size.height}:${minNs ?: "?"}/${stallNs ?: "?"}"
+        } ?: "none"
         // 物理 id 用字符串 key 读（LOGICAL_MULTI_CAMERA_PHYSICAL_IDS 在部分 SDK 上取不到）
         @Suppress("UNCHECKED_CAST")
         val pids = runCatching {
@@ -3942,6 +4655,7 @@ class CameraController(private val context: Context, private val render: RenderC
                 "equiv" to "%.1f".format(equiv),
                 "caps" to caps,
                 "rawSizes" to rawSizes,
+                "rawMinFrameAndStallNs" to rawTiming,
                 "physicalIds" to pids,
                 "maxZoom" to (c.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: -1f),
                 "tags" to interesting.ifEmpty { "none" },
@@ -4248,13 +4962,25 @@ class CameraController(private val context: Context, private val render: RenderC
         // NN 降噪（v0.10.102）：NN 路线已判死（2026-10-02），设置入口已删，恒关
         val nnDn = false
         // 先占在飞名额再解锁，避免"解锁瞬间用户又按一次"导致计数漏加
-        rendersInFlight.incrementAndGet()
         // 高光保护（v0.10.110）：成片 EV 加上本次欠曝量做补偿（预览用原数组）——
         // 曝光欠 X + 提亮补 X ⇒ 中间调与预览一致，高光因为少收光子而不裁切。
         // ⚠ 定义在 done **之前**是 E1-2 的要求：下面的快照与下发必须是同一份数组。
         // 阶段 3：engine_slot != 0 时在此归零（EngineScope）；= 0 时返回同一实例，零回归
         val filmStill = acceptedCaptureFilm(compensate = true)
-        val spectral = captureSpectral
+        val spectral = try { captureSpectral?.withFrame(meta) } catch (e: Exception) {
+            captureNotice("徕卡色彩标定缺失，未生成照片")
+            EngineBridge.nativeAppendLog(EngineBridge.LEVEL_ERROR, "camera", "digital.calibration_failed",
+                kv("error" to e.toString()))
+            releaseBurst()
+            capturing = false
+            capturePhase = 0
+            releasePreviewScaleGuard()
+            return
+        }
+        rendersInFlight.incrementAndGet()
+        // Later captures may update these members while this render is in flight.
+        val rotation = stillRot
+        val refNoiseScale = burstRefNoiseScale
         // 成片参数快照（E1-2 / ADR-4）：在此处取 —— 紧邻下发点；snapshotOf 内 copyOf()
         // 冻结（filmParamsForStill 在无欠曝补偿时返回的正是活跃数组 filmParams 本身，
         // 后台落盘线程执行时用户可能已改参数，不冻结就是假快照）。
@@ -4289,7 +5015,7 @@ class CameraController(private val context: Context, private val render: RenderC
         // 1.6~3.4s 的合成链挪出预览线程 —— 否则预览的 updateTexImage 全排在它
         // 后面，"拍完挪手机画面完全冻住 1~2 秒"。启动失败即回退预览线程。
         val useStill = (prefs.getBoolean("still_thread", false) ||
-            filmStill[98].toInt() == EngineScope.SPEKTRAFILM_SLOT) &&
+            EngineScope.usesRawProfile(filmStill[98].toInt())) &&
             StillRenderClient.ensureStarted()
         // NN 同帧 A/B（v0.10.102）：NN 路线已判死，入口随 nn_dn 一并删除，恒关
         val nnAb = false
@@ -4307,7 +5033,7 @@ class CameraController(private val context: Context, private val render: RenderC
                 hdrHighIdx = hdrHighIdx, done)
         } else if (useStill) {
             StillRenderClient.submitRawBurst(fuseBufs, fuseStrides, refW, refH, meta,
-                stillRot, filmStill, demosaic, noiseStrength, burstRefNoiseScale,
+                rotation, filmStill, demosaic, noiseStrength, refNoiseScale,
                 useDft, alignL1, alignAb, p0Sub, nnDn, shortRatio = shortRatio,
                 shortSat = shortSatFrac, tenBit = tenBit, hdrEv = hdrEvArr,
                 hdrGainArr = hdrGainArr, hdrHighIdx = hdrHighIdx, spectral = spectral) { bytes, w, h ->
@@ -4322,8 +5048,8 @@ class CameraController(private val context: Context, private val render: RenderC
                     )
                     EngineBridge.nativeFlushLogs()
                     render.submitRawBurst(fuseBufs, fuseStrides, refW, refH, meta,
-                        stillRot, filmStill, demosaic, noiseStrength,
-                        burstRefNoiseScale, useDft, alignL1, alignAb, p0Sub, nnDn,
+                        rotation, filmStill, demosaic, noiseStrength,
+                        refNoiseScale, useDft, alignL1, alignAb, p0Sub, nnDn,
                         shortRatio = shortRatio, shortSat = shortSatFrac,
                         tenBit = tenBit, hdrEv = hdrEvArr, hdrGainArr = hdrGainArr,
                         hdrHighIdx = hdrHighIdx, spectral = spectral, onDone = done)
@@ -4331,7 +5057,7 @@ class CameraController(private val context: Context, private val render: RenderC
             }
         } else {
             render.submitRawBurst(fuseBufs, fuseStrides, refW, refH, meta,
-                stillRot, filmStill, demosaic, noiseStrength, burstRefNoiseScale,
+                rotation, filmStill, demosaic, noiseStrength, refNoiseScale,
                 useDft, alignL1, alignAb, p0Sub, nnDn,
                 shortRatio = shortRatio, shortSat = shortSatFrac,
                 tenBit = tenBit, hdrEv = hdrEvArr, hdrGainArr = hdrGainArr,
@@ -4463,12 +5189,16 @@ class CameraController(private val context: Context, private val render: RenderC
     private fun extractRawMeta(
         result: TotalCaptureResult,
         ch: CameraCharacteristics?,
+        preview: Boolean = false,
     ): RenderClient.RawFrameMeta {
         val black4 = FloatArray(4)
         val dynBl: FloatArray? = if (Build.VERSION.SDK_INT >= 28) {
             result.get(CaptureResult.SENSOR_DYNAMIC_BLACK_LEVEL)
         } else null
-        if (dynBl != null && dynBl.size >= 4) {
+        if (preview && dynBl != null && dynBl.size >= 4) {
+            // Camera2 reports dynamic black levels in Bayer phase order.
+            dynBl.copyInto(black4, endIndex = 4)
+        } else if (dynBl != null && dynBl.size >= 4) {
             // dynamic 顺序 [R, Geven, Godd, B]：G 通道按行奇偶取下标 1/2
             var i = 0
             for (y in 0..1) for (x in 0..1) {
@@ -4502,10 +5232,24 @@ class CameraController(private val context: Context, private val render: RenderC
             val r = n[0].toFloat()
             val g = n[1].toFloat()
             val b = n[2].toFloat()
-            if (r > 0f && g > 0f && b > 0f) {
+            if (r.isFinite() && g.isFinite() && b.isFinite() && r > 0f && g > 0f && b > 0f) {
                 nR = r; nG = g; nB = b
             }
         }
+        // Use this result's AWB when SENSOR_NEUTRAL_COLOR_POINT is absent. The
+        // legacy running estimate below is retained for the shared RAW fallback,
+        // but may not masquerade as a same-frame M9 illuminant measurement.
+        if (nR <= 0f || nG <= 0f || nB <= 0f) {
+            result.get(CaptureResult.COLOR_CORRECTION_GAINS)?.let { gains ->
+                val green = (gains.greenEven + gains.greenOdd) * 0.5f
+                if (green.isFinite() && gains.red.isFinite() && gains.blue.isFinite() &&
+                    green > 0f && gains.red > 0f && gains.blue > 0f) {
+                    nR = green / gains.red; nG = 1f; nB = green / gains.blue
+                }
+            }
+        }
+        val hasFrameNeutral = nR.isFinite() && nG.isFinite() && nB.isFinite() &&
+            nR > 0f && nG > 0f && nB > 0f
         if (nR <= 0f || nG <= 0f || nB <= 0f) {
             // 兜底：AWB 实时增益估计（neutral = 1/gain，G 归一）；再兜底全中性
             if (estGainR > 0.001f && estGainB > 0.001f) {
@@ -4528,6 +5272,84 @@ class CameraController(private val context: Context, private val render: RenderC
             null
         }
         val ccm = stdCcm ?: halCcm
+        // 镜头阴影校正（LSC，M3 P0）：HAL 的 cols×rows×4 增益图（R/Gr/Gb/B 平面，
+        // X300 实测 17×13、中心 1.000、角落 6.236 = 未校正时角落原始亮度仅中心 ~16%）。
+        // 探针日志保留原始口径；prefs "lsc" 关 → lsc = null（引擎用恒等增益，A/B 对照）。
+        var lsc: FloatArray? = null
+        var lscCols = 1
+        var lscRows = 1
+        val lscOn = appPrefs.getBoolean("lsc", true)
+        result.get(CaptureResult.STATISTICS_LENS_SHADING_CORRECTION_MAP)?.let { m ->
+            val rows = m.rowCount
+            val cols = m.columnCount
+            if (rows > 1 && cols > 1) {
+                if (!preview) EngineBridge.nativeAppendLog(
+                    EngineBridge.LEVEL_INFO, "camera", "raw.lsc",
+                    kv(
+                        "grid" to "${cols}x${rows}",
+                        "mode" to (result.get(CaptureResult.STATISTICS_LENS_SHADING_MAP_MODE) ?: -1),
+                        "center" to "%.3f".format(m.getGainFactor(0, cols / 2, rows / 2)),
+                        "corner" to "%.3f".format(m.getGainFactor(0, 0, 0)),
+                        "cornerBR" to "%.3f".format(m.getGainFactor(0, cols - 1, rows - 1)),
+                        "on" to lscOn,
+                    ),
+                )
+                if (lscOn) {
+                    // Gr/Gb 折成均值（两平面增益差异 <1%，色偏主因在 R/B 与 G 之间）。
+                    // v0.10.25 边缘软限幅（prefs lsc_damp，默认开）：只压高增益区
+                    // （knee 2.5 以上），中心 1.0 与 knee 内线性段不动。
+                    // 实现 = 通道共享阻尼因子：每网格点按四平面的最大增益算压缩比，
+                    // 三通道同乘 —— 严格保持通道比（否则各通道压缩比略异会在边缘
+                    // 引入 a* ±0.9 的色度漂移，v0.10.25 首版实测）。
+                    // 依据：① 平面间角落增益差（R 6.31 vs B 5.85）的色度漂移被抑制；
+                    // ② 与渲染 EV +0.7 叠加后边缘净亮度 +0.3EV，避免外圈过曝。
+                    // 代价：保留 ~0.4EV 的边缘晕影（阻尼后校正不足），温和暗角。
+                    val damp = appPrefs.getBoolean("lsc_damp", true)
+                    val buf = FloatArray(rows * cols * 3)
+                    var i = 0
+                    for (y in 0 until rows) for (x in 0 until cols) {
+                        val g0 = m.getGainFactor(0, x, y)
+                        val g1 = 0.5f * (m.getGainFactor(1, x, y) + m.getGainFactor(2, x, y))
+                        val g2 = m.getGainFactor(3, x, y)
+                        val gMax = maxOf(g0, g1, g2)
+                        // v0.10.69：硬 knee → 平滑正部软 knee（修用户实测的暗光竖线）。
+                        // 硬拐点在 gMax 跨过 2.5 的格点处造成增益**斜率突变**，离线实测
+                        // 二阶差 0.1438 vs 曲线本底 0.0898，位置 = 第 1 列 = W/17
+                        // = 原图 x≈181 —— 与用户实测竖线位置精确吻合（插值后成马赫带，
+                        // 暗光下拐点两侧噪声放大差异使其显形；开灯噪声被压过则不可见）。
+                        // 软 knee 用平滑正部 (d+√(d²+w²))/2，w=0.3：二阶差回落到 0.0894
+                        // （= 本底，人为跳变完全消失），角落增益仍压到 3.179
+                        //（硬版本 3.187），阻尼意图不变。
+                        val f = if (!damp) 1f else {
+                            val d = gMax - 2.5f
+                            val w = 0.3f
+                            (gMax - 0.25f * (d + kotlin.math.sqrt(d * d + w * w))) / gMax
+                        }
+                        buf[i++] = g0 * f
+                        buf[i++] = g1 * f
+                        buf[i++] = g2 * f
+                    }
+                    lsc = buf
+                    lscCols = cols
+                    lscRows = rows
+                    if (!preview) EngineBridge.nativeAppendLog(
+                        EngineBridge.LEVEL_INFO, "camera", "raw.lsc.damp",
+                        kv("on" to damp, "knee" to "2.5", "ratio" to "0.5", "softW" to "0.3",
+                            "shared" to "per-pixel-max"),
+                    )
+                }
+            }
+        }
+        val sensorIso = result.get(CaptureResult.SENSOR_SENSITIVITY)?.coerceAtLeast(0) ?: 0
+        if (preview) {
+            return RenderClient.RawFrameMeta(
+                colorFilterArrangement, black4, whiteLevel,
+                floatArrayOf(nR, nG, nB), ccm, null, 0f,
+                lsc, lscCols, lscRows, ccmStd = stdCcm != null,
+                sceneWhiteXy = if (hasFrameNeutral) M9CameraCalibration.sceneWhite(ch, floatArrayOf(nR, nG, nB)) else null,
+                sensorIso = sensorIso,
+            )
+        }
         // ── 噪声模型（C 专项，2026-09-29；来源可切换：设置页「噪声模型」）─────
         // 优先级：用户选定的标定（GCam .c，NoiseCalibStore）> Camera2
         // SENSOR_NOISE_PROFILE（auto，默认）> ISO 估算 legacy。
@@ -4539,7 +5361,7 @@ class CameraController(private val context: Context, private val render: RenderC
         var noiseModel: FloatArray? = null
         var noiseSigma = 0f
         var nzSrc = "legacy"
-        val isoNow = (result.get(CaptureResult.SENSOR_SENSITIVITY) ?: 100).coerceAtLeast(50)
+        val isoNow = (sensorIso.takeIf { it > 0 } ?: 100).coerceAtLeast(50)
         val nmSel = appPrefs.getString("noise_model_src", NoiseCalibStore.AUTO)
             ?: NoiseCalibStore.AUTO
         if (nmSel != NoiseCalibStore.AUTO) {
@@ -4639,79 +5461,13 @@ class CameraController(private val context: Context, private val render: RenderC
         if (noiseModel == null) {
             noiseSigma = (0.012 + 0.000008 * isoNow).toFloat()
         }
-        // 镜头阴影校正（LSC，M3 P0）：HAL 的 cols×rows×4 增益图（R/Gr/Gb/B 平面，
-        // X300 实测 17×13、中心 1.000、角落 6.236 = 未校正时角落原始亮度仅中心 ~16%）。
-        // 探针日志保留原始口径；prefs "lsc" 关 → lsc = null（引擎用恒等增益，A/B 对照）。
-        var lsc: FloatArray? = null
-        var lscCols = 1
-        var lscRows = 1
-        val lscOn = appPrefs.getBoolean("lsc", true)
-        result.get(CaptureResult.STATISTICS_LENS_SHADING_CORRECTION_MAP)?.let { m ->
-            val rows = m.rowCount
-            val cols = m.columnCount
-            if (rows > 1 && cols > 1) {
-                EngineBridge.nativeAppendLog(
-                    EngineBridge.LEVEL_INFO, "camera", "raw.lsc",
-                    kv(
-                        "grid" to "${cols}x${rows}",
-                        "mode" to (result.get(CaptureResult.STATISTICS_LENS_SHADING_MAP_MODE) ?: -1),
-                        "center" to "%.3f".format(m.getGainFactor(0, cols / 2, rows / 2)),
-                        "corner" to "%.3f".format(m.getGainFactor(0, 0, 0)),
-                        "cornerBR" to "%.3f".format(m.getGainFactor(0, cols - 1, rows - 1)),
-                        "on" to lscOn,
-                    ),
-                )
-                if (lscOn) {
-                    // Gr/Gb 折成均值（两平面增益差异 <1%，色偏主因在 R/B 与 G 之间）。
-                    // v0.10.25 边缘软限幅（prefs lsc_damp，默认开）：只压高增益区
-                    // （knee 2.5 以上），中心 1.0 与 knee 内线性段不动。
-                    // 实现 = 通道共享阻尼因子：每网格点按四平面的最大增益算压缩比，
-                    // 三通道同乘 —— 严格保持通道比（否则各通道压缩比略异会在边缘
-                    // 引入 a* ±0.9 的色度漂移，v0.10.25 首版实测）。
-                    // 依据：① 平面间角落增益差（R 6.31 vs B 5.85）的色度漂移被抑制；
-                    // ② 与渲染 EV +0.7 叠加后边缘净亮度 +0.3EV，避免外圈过曝。
-                    // 代价：保留 ~0.4EV 的边缘晕影（阻尼后校正不足），温和暗角。
-                    val damp = appPrefs.getBoolean("lsc_damp", true)
-                    val buf = FloatArray(rows * cols * 3)
-                    var i = 0
-                    for (y in 0 until rows) for (x in 0 until cols) {
-                        val g0 = m.getGainFactor(0, x, y)
-                        val g1 = 0.5f * (m.getGainFactor(1, x, y) + m.getGainFactor(2, x, y))
-                        val g2 = m.getGainFactor(3, x, y)
-                        val gMax = maxOf(g0, g1, g2)
-                        // v0.10.69：硬 knee → 平滑正部软 knee（修用户实测的暗光竖线）。
-                        // 硬拐点在 gMax 跨过 2.5 的格点处造成增益**斜率突变**，离线实测
-                        // 二阶差 0.1438 vs 曲线本底 0.0898，位置 = 第 1 列 = W/17
-                        // = 原图 x≈181 —— 与用户实测竖线位置精确吻合（插值后成马赫带，
-                        // 暗光下拐点两侧噪声放大差异使其显形；开灯噪声被压过则不可见）。
-                        // 软 knee 用平滑正部 (d+√(d²+w²))/2，w=0.3：二阶差回落到 0.0894
-                        // （= 本底，人为跳变完全消失），角落增益仍压到 3.179
-                        //（硬版本 3.187），阻尼意图不变。
-                        val f = if (!damp) 1f else {
-                            val d = gMax - 2.5f
-                            val w = 0.3f
-                            (gMax - 0.25f * (d + kotlin.math.sqrt(d * d + w * w))) / gMax
-                        }
-                        buf[i++] = g0 * f
-                        buf[i++] = g1 * f
-                        buf[i++] = g2 * f
-                    }
-                    lsc = buf
-                    lscCols = cols
-                    lscRows = rows
-                    EngineBridge.nativeAppendLog(
-                        EngineBridge.LEVEL_INFO, "camera", "raw.lsc.damp",
-                        kv("on" to damp, "knee" to "2.5", "ratio" to "0.5", "softW" to "0.3",
-                            "shared" to "per-pixel-max"),
-                    )
-                }
-            }
-        }
         return RenderClient.RawFrameMeta(
             colorFilterArrangement, black4, whiteLevel,
             floatArrayOf(nR, nG, nB), ccm, noiseModel, noiseSigma,
             lsc, lscCols, lscRows,
             ccmStd = stdCcm != null,
+            sceneWhiteXy = if (hasFrameNeutral) M9CameraCalibration.sceneWhite(ch, floatArrayOf(nR, nG, nB)) else null,
+            sensorIso = sensorIso,
         )
     }
 

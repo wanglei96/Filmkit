@@ -218,6 +218,7 @@ private fun FilmKitNav(onRegisterVolume: ((() -> Unit)?) -> Unit) {
         // ── 相机页：常驻底层（相册打开时也保留）──
         if (screen == "camera" || overlay) {
             CameraScreen(
+                isVisible = { screen == "camera" },
                 onOpenSettings = { screen = "settings" },
                 onOpenGallery = {
                     galleryFrom = "camera"

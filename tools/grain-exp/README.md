@@ -1,3 +1,12 @@
+# 当前颗粒实现（0.15.34）
+
+生产算法已切换为 Newson 等人的 IPOL 2017 Poisson Boolean 圆盘模型，完整 MC800。
+`newson/` 包含作者 CPU 数值 oracle、手机 GPU 探针与验证工具。
+生产 shader 为 `core/engine/src/render/BooleanGrainShader.h`。
+以下 darktable 测试和结果仅是历史记录，不能证明当前颗粒通过。
+
+---
+
 # E4-3 颗粒（grain）离线验收
 
 颗粒引擎按 darktable `src/iop/grain.c` 重写（3 八度 simplex + 128² 相纸响应 LUT + ISO 尺寸 +

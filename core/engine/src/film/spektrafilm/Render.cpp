@@ -12,6 +12,7 @@
 #include <chrono>
 #include <cmath>
 #include <memory>
+#include <numbers>
 #include <optional>
 
 namespace filmkit::spektrafilm {
@@ -186,7 +187,8 @@ bool renderSrgb(Buffer& image, std::size_t size, std::size_t width, std::size_t 
     }
     for (auto& value : white) value /= p.scanner.normalizer;
 #if defined(FILMKIT_VULKAN_STILL_PROBE) && defined(__aarch64__)
-    if (!tryVulkanScan(pixels(), static_cast<int>(width), static_cast<int>(height), white,
+    // The experimental GPU scan can pack the base directly, before the recipe look.
+    if (p.scanLook || !tryVulkanScan(pixels(), static_cast<int>(width), static_cast<int>(height), white,
                        p.scanLensBlur, p.unsharpSigma, p.unsharpAmount, !p.grain.active))
 #endif
     {
@@ -197,6 +199,10 @@ bool renderSrgb(Buffer& image, std::size_t size, std::size_t width, std::size_t 
                             timings ? &t.scanOutputParts : nullptr,
                             !p.grain.active)) return false;
     }
+    if (p.scanLook && !parallelPixels(size, workers.output, [&](auto begin, auto count) {
+            for (auto& rgb : pixels().subspan(begin, count)) rgb = p.scanLook->apply(rgb);
+            return true;
+        })) return false;
     mark(t.scanOutput);
     pool.reset();
     t.total = std::chrono::duration<double>(Clock::now() - start).count();
@@ -205,6 +211,151 @@ bool renderSrgb(Buffer& image, std::size_t size, std::size_t width, std::size_t 
 }
 
 }  // namespace
+
+bool ScanLook::prepare() {
+    if (lutSide || !lut.empty()) {
+        if (lutSide < 2 || lutSide > 65 ||
+            lut.size() != std::size_t(lutSide) * lutSide * lutSide) return false;
+        return std::all_of(lut.begin(), lut.end(), [](const auto& rgb) {
+            return std::all_of(rgb.begin(), rgb.end(), [](double c) {
+                return std::isfinite(c) && c >= 0.0 && c <= 1.0;
+            });
+        });
+    }
+    if (toneInput.front() != 0.0 || toneInput.back() != 100.0 ||
+        toneOutput.front() != 0.0 || toneOutput.back() != 100.0) return false;
+    std::array<double, 8> step, secant;
+    for (std::size_t i = 0; i < step.size(); ++i) {
+        step[i] = toneInput[i + 1] - toneInput[i];
+        if (step[i] < 1.0 || toneOutput[i + 1] <= toneOutput[i]) return false;
+        secant[i] = (toneOutput[i + 1] - toneOutput[i]) / step[i];
+    }
+    for (std::size_t i = 0; i < hueTurn.size(); ++i) {
+        if (std::abs(hueTurn[i]) > 180.0 || std::abs(logChromaRatio[i]) > 4.0) return false;
+    }
+    // Monotone PCHIP derivatives for increasing tone knots.
+    const auto endpoint = [](double h0, double h1, double d0, double d1) {
+        return std::max(0.0, ((2.0 * h0 + h1) * d0 - h0 * d1) / (h0 + h1));
+    };
+    toneSlope.front() = endpoint(step[0], step[1], secant[0], secant[1]);
+    toneSlope.back() = endpoint(step[7], step[6], secant[7], secant[6]);
+    for (std::size_t i = 1; i + 1 < toneSlope.size(); ++i) {
+        const double w1 = 2.0 * step[i] + step[i - 1];
+        const double w2 = step[i] + 2.0 * step[i - 1];
+        toneSlope[i] = (w1 + w2) / (w1 / secant[i - 1] + w2 / secant[i]);
+    }
+    return true;
+}
+
+double ScanLook::lightness(double input) const {
+    if (input <= 0.0 || input >= 100.0) return std::clamp(input, 0.0, 100.0);
+    const auto i = std::upper_bound(toneInput.begin(), toneInput.end(), input) - toneInput.begin() - 1;
+    const double step = toneInput[i + 1] - toneInput[i];
+    const double t = (input - toneInput[i]) / step, u = 1.0 - t;
+    return u * u * ((1.0 + 2.0 * t) * toneOutput[i] + t * step * toneSlope[i]) +
+           t * t * ((1.0 + 2.0 * u) * toneOutput[i + 1] - u * step * toneSlope[i + 1]);
+}
+
+Triplet ScanLook::apply(Triplet rgb) const {
+    if (!lut.empty()) {
+        std::array<double, 3> fraction;
+        std::array<std::size_t, 3> stride{std::size_t(lutSide) * lutSide, lutSide, 1};
+        std::size_t index = 0;
+        for (std::size_t c = 0; c < 3; ++c) {
+            const double position = (std::isnan(rgb[c]) ? 0.0 : std::clamp(rgb[c], 0.0, 1.0)) * (lutSide - 1);
+            const auto lower = static_cast<std::size_t>(position);
+            fraction[c] = position - lower;
+            index += lower * stride[c];
+            if (lower == lutSide - 1) stride[c] = 0;
+        }
+        std::array<std::size_t, 3> order{0, 1, 2};
+        std::sort(order.begin(), order.end(), [&](auto a, auto b) { return fraction[a] > fraction[b]; });
+        const auto a = order[0], b = order[1], c = order[2];
+        // Four-vertex barycentric form of LittleCMS TetrahedralInterpFloat's six cases.
+        const auto& v0 = lut[index];
+        const auto& v1 = lut[index += stride[a]];
+        const auto& v2 = lut[index += stride[b]];
+        const auto& v3 = lut[index + stride[c]];
+        Triplet out;
+        for (std::size_t channel = 0; channel < 3; ++channel) {
+            out[channel] = (1.0 - fraction[a]) * v0[channel] +
+                           (fraction[a] - fraction[b]) * v1[channel] +
+                           (fraction[b] - fraction[c]) * v2[channel] + fraction[c] * v3[channel];
+        }
+        return out;
+    }
+    constexpr double delta = 6.0 / 29.0;
+    constexpr double radians = std::numbers::pi / 180.0;
+    const auto unit = [](double x) { return std::clamp(x, 0.0, 1.0); };
+    for (auto& c : rgb) {
+        c = unit(c);
+        c = c <= 0.04045 ? c / 12.92 : std::pow((c + 0.055) / 1.055, 2.4);
+    }
+    const auto labF = [](double c) {
+        return c > delta * delta * delta ? std::cbrt(c) : c / (3.0 * delta * delta) + 4.0 / 29.0;
+    };
+    const auto [r, g, b] = rgb;
+    const double x = labF((0.412453 * r + 0.357580 * g + 0.180423 * b) / 0.95047);
+    const double y = labF(0.212671 * r + 0.715160 * g + 0.072169 * b);
+    const double z = labF((0.019334 * r + 0.119193 * g + 0.950227 * b) / 1.08883);
+    const double L = 116.0 * y - 16.0;
+    const double a = 500.0 * (x - y), bb = 200.0 * (y - z);
+    const double chroma = std::hypot(a, bb);
+    const double support = unit((chroma - 2.0) / 10.0) * unit((L - 3.0) / 10.0) * unit((100.0 - L) / 10.0);
+    double outA = a, outB = bb;
+    if (support > 0.0) {
+        static const auto centers = [] {
+            std::array<std::array<double, 2>, 12> xy;
+            for (std::size_t i = 0; i < xy.size(); ++i) {
+                const double angle = i * 30.0 * radians;
+                xy[i] = {std::cos(angle), std::sin(angle)};
+            }
+            return xy;
+        }();
+        double sum = 0.0, turn = 0.0, ratio = 0.0;
+        const double ca = a / chroma, cb = bb / chroma;
+        for (std::size_t i = 0; i < centers.size(); ++i) {
+            const double weight = std::exp(8.0 * (ca * centers[i][0] + cb * centers[i][1] - 1.0));
+            sum += weight;
+            turn += weight * hueTurn[i];
+            ratio += weight * logChromaRatio[i];
+        }
+        const double rotation = support / sum * turn * radians;
+        const double scale = std::exp(support / sum * ratio);
+        outA = scale * (a * std::cos(rotation) - bb * std::sin(rotation));
+        outB = scale * (a * std::sin(rotation) + bb * std::cos(rotation));
+    }
+    const double fy = (lightness(L) + 16.0) / 116.0;
+    const auto labInverse = [](double c) {
+        return c > delta ? c * c * c : 3.0 * delta * delta * (c - 4.0 / 29.0);
+    };
+    const double Y = labInverse(fy);
+    const auto linearRgb = [&](double chromaScale) -> Triplet {
+        const double X = 0.95047 * labInverse(fy + outA * chromaScale / 500.0);
+        const double Z = 1.08883 * labInverse(fy - outB * chromaScale / 200.0);
+        return {3.2404542 * X - 1.5371385 * Y - 0.4985314 * Z,
+               -0.9692660 * X + 1.8760108 * Y + 0.0415560 * Z,
+                0.0556434 * X - 0.2040259 * Y + 1.0572252 * Z};
+    };
+    const auto inGamut = [](Triplet v) {
+        return std::all_of(v.begin(), v.end(), [](double c) { return c >= -1e-7 && c <= 1.0 + 1e-7; });
+    };
+    auto out = linearRgb(1.0);
+    if (!inGamut(out)) {
+        double lo = 0.0, hi = 1.0;
+        for (int i = 0; i < 18; ++i) {
+            const double mid = (lo + hi) * 0.5;
+            if (inGamut(linearRgb(mid))) lo = mid;
+            else hi = mid;
+        }
+        out = linearRgb(lo);
+    }
+    for (auto& c : out) {
+        c = unit(c);
+        c = c <= 0.0031308 ? 12.92 * c : 1.055 * std::pow(c, 1.0 / 2.4) - 0.055;
+    }
+    return out;
+}
 
 bool renderNegativeSrgb(std::vector<Triplet>& image, std::size_t width, std::size_t height,
                         const NegativeRenderParams& p, SpectralBackend backend, RenderWorkers workers,

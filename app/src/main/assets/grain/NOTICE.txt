@@ -1,0 +1,13 @@
+Film grain rendering
+Copyright (C) 2016 IPOL Image Processing On Line
+Alasdair Newson, Julie Delon, Bruno Galerne; paper with Noura Faraj.
+Realistic Film Grain Rendering, IPOL 7 (2017), DOI 10.5201/ipol.2017.192.
+Authors implementation: https://github.com/alasdairnewson/film_grain_rendering
+Reference commit: 4dbdf368418cc20afa00749d14e30fc7bc32cda7
+License: GNU GPL version 3 or later, see LICENSE-GPL-3.0.txt.
+
+FilmKit modifications (2026-12-02): OpenGL ES port; signed boundary cells;
+output-pixel-centre coordinates; Gaussian filter scale applied once (paper
+Eq. 4); cached density and MC offsets; Lab lightness adapter and four controls.
+Production: core/engine/src/render/BooleanGrainShader.h and FrameRenderer.cpp.
+Numerical reference and device probes: tools/grain-exp/newson/.

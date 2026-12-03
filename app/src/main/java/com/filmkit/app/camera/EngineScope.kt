@@ -70,6 +70,7 @@ internal object EngineScope {
         0 -> "filmic"
         1 -> "sigmoid"
         2 -> "Spektrafilm"
+        3 -> "数码相机"
         else -> "engine$slot"
     }
 
@@ -184,7 +185,10 @@ internal object EngineScope {
      * 加第 3 个引擎时两处要同步。
      */
     const val SPEKTRAFILM_SLOT = 2
-    val KNOWN_ENGINE_SLOTS: Set<Int> = setOf(0, 1, SPEKTRAFILM_SLOT)
+    const val DIGITAL_SLOT = 3
+    val KNOWN_ENGINE_SLOTS: Set<Int> = setOf(0, 1, SPEKTRAFILM_SLOT, DIGITAL_SLOT)
+
+    fun usesRawProfile(slot: Int): Boolean = slot == SPEKTRAFILM_SLOT || slot == DIGITAL_SLOT
 
     // The native spectral recipe owns these stages. Sensor reconstruction and
     // cleanup slots are deliberately absent; they remain fully operational.
@@ -202,9 +206,16 @@ internal object EngineScope {
         put(99, 0.0)
     }
 
+    // These controls run once, after the digital camera colour/tonal stage.
+    // Exposure and WB stay in RAW reconstruction; filmic/spectral internals stay bypassed.
+    val DIGITAL_STYLE_SLOTS: Set<Int> = setOf(4, 20, 21, 22, 23, 24, 25, 26, 27,
+        60, 61, 62, 63, 64, 65, 66, 67, 68, 78, 90, 91, 92, 93, 94, 95, 96, 97)
+    val DIGITAL_BYPASS: Map<Int, Double> = SPEKTRAFILM_BYPASS.filterKeys { it !in DIGITAL_STYLE_SLOTS }
+
     fun neutralizeFor(engineSlot: Int): Map<Int, Double> = when (engineSlot) {
         1 -> NEUTRALIZE
         SPEKTRAFILM_SLOT -> SPEKTRAFILM_BYPASS
+        DIGITAL_SLOT -> DIGITAL_BYPASS
         else -> emptyMap()
     }
 

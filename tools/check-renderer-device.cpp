@@ -21,6 +21,7 @@
 // --highlight-cases (no-short -> accepted short -> no-short -> plain -> single -> no-short).
 // --raw-directory DIR (four fN.raw files and generated replay.txt calibration).
 // --single-raw (only f0.raw, no synthetic or duplicated burst observations).
+// --spectral-viewfinder (exercise the live Bayer + LUT shader with readback).
 // --spektrafilm-vulkan (verify the JNI probe and opt in on the frozen recipe).
 // --scan-cam16 PATH (map the production CAM16 asset).
 // --expect-source-white (assert production resolve event for each HDR capture).
@@ -37,6 +38,11 @@
 // --prefilter-cases (24 repeated burst/single x CS/CM x PC3D captures).
 // --ae-hal (production HAL exposure mode; avoid uninitialized preview AE history).
 // --synthetic-feedback 0|1 (prime real preview statistics for slot 0 or 1 with a test pattern).
+// --digital PROFILE [--digital-sharp-radius 0.7] [--digital-sharp-amount 0.35]
+// --digital-viewfinder (same RAW geometry path, direct signed tetrahedral LUT)
+// --digital-cache-check (with viewfinder, checks recipe/style switch, sharpening and reinit)
+// --digital-control FIELD VALUE (repeatable, digital post controls)
+// --digital-lut-check (FP32/FP16 shared shader versus CPU FP64)
 // --spektrafilm PROFILE RESPONSE (production recipe, test RGBA and HDR gainmap).
 // --print-ev EV (Spektrafilm enlarger exposure, independent of capture EV).
 // --spektrafilm-grain (enable seeded grain for Spektrafilm replay).
@@ -67,6 +73,7 @@
 #include <thread>
 #include <vector>
 #include "../core/engine/src/film/EngineRegistry.h"
+#include "../core/engine/src/film/digital/Viewfinder.h"
 #include "../core/engine/src/film/spektrafilm/OutputGamut.h"
 #include "../core/engine/src/render/FrameRenderer.h"
 #include "../core/engine/src/log/Logger.h"
@@ -272,6 +279,178 @@ void checkAllocation() {
   }
 }
 }
+void checkDigitalLut(const std::string& path) {
+  std::ifstream file(path, std::ios::binary);
+  require(bool(file), "cannot read digital precision fixture");
+  const std::vector<char> bytes(std::istreambuf_iterator<char>(file), {});
+  std::string error;
+  const auto profile = filmkit::digital::loadProfile(std::as_bytes(std::span(bytes)), &error);
+  require(bool(profile), error);
+  const auto compile = [](GLenum type, const std::string& source) {
+    const GLuint shader = glCreateShader(type);
+    const char* text = source.c_str();
+    glShaderSource(shader, 1, &text, nullptr);
+    glCompileShader(shader);
+    GLint ok = 0;
+    glGetShaderiv(shader, GL_COMPILE_STATUS, &ok);
+    std::array<char, 4096> log{};
+    glGetShaderInfoLog(shader, log.size(), nullptr, log.data());
+    require(ok, std::string("precision shader: ") + log.data());
+    return shader;
+  };
+  const GLuint vertex = compile(GL_VERTEX_SHADER, R"(#version 300 es
+void main() {
+  vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));
+  gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
+})");
+  const GLuint fragment = compile(GL_FRAGMENT_SHADER,
+      std::string(R"(#version 300 es
+precision highp float;
+precision highp int;
+uniform highp sampler3D uRecipe;
+uniform highp sampler2D uScene;
+uniform float uExposure;
+uniform vec3 uShaper;
+layout(location=0) out vec4 color;
+)") + filmkit::digital::kLookupGlsl + R"(
+void main() { color = vec4(digitalLookup(texelFetch(uScene, ivec2(gl_FragCoord.xy), 0).rgb), 1.0); }
+)");
+  const GLuint program = glCreateProgram();
+  glAttachShader(program, vertex);
+  glAttachShader(program, fragment);
+  glLinkProgram(program);
+  GLint linked = 0;
+  glGetProgramiv(program, GL_LINK_STATUS, &linked);
+  require(linked, "precision program link failed");
+  glDeleteShader(vertex);
+  glDeleteShader(fragment);
+  glUseProgram(program);
+  constexpr int width = 1024;
+  const std::size_t sampleCount = profile->firmware ? 65536 : profile->lut.size() + 8192;
+  const int height = static_cast<int>((sampleCount + width - 1) / width);
+  const std::size_t count = std::size_t(width) * height;
+  std::vector<float> input(count * 4, 1.f), output(count * 4), lut(profile->lut.size() * 4, 1.f);
+  std::vector<filmkit::digital::Triplet> reference(count);
+  const double logarithm = std::log1p(profile->shaperScale * profile->shaperMax);
+  const auto inverse = [&](double t) {
+    const double signedT = 2*t-1;
+    return std::copysign(std::expm1(std::abs(signedT) * logarithm) / profile->shaperScale, signedT);
+  };
+  std::uint64_t random = 0x464b4431;
+  for (std::size_t i = 0; i < count; ++i) {
+    for (int c = 0; c < 3; ++c) {
+      double value;
+      if (i < profile->lut.size()) {
+        const std::size_t stride = c == 0 ? profile->side * profile->side : c == 1 ? profile->side : 1;
+        value = inverse(double(i / stride % profile->side) / (profile->side - 1));
+      } else {
+        random = random * 6364136223846793005ULL + 1;
+        value = inverse(double(random >> 11) / 9007199254740992.0) * 1.1;
+      }
+      input[4*i+c] = static_cast<float>(profile->firmware ? (double((random >> 24) % 19660) - 1638 + .5) / 16383.0 : value);
+    }
+  }
+  const std::array<filmkit::digital::Triplet, 5> edgeCases{{
+      {-16, -1, -.000000001}, {0, 0, 0}, {1, 2, 16}, {-32, 32, 0}, {-.0, 1e-30, -1e-30}}};
+  for (std::size_t i = 0; i < edgeCases.size(); ++i)
+    for (int c = 0; c < 3; ++c) input[4*i+c] = static_cast<float>(edgeCases[i][c]);
+  for (std::size_t i = 0; i < profile->lut.size(); ++i)
+    for (int c = 0; c < 3; ++c) lut[4*i+c] = static_cast<float>(profile->lut[i][c]);
+  GLuint textures[4]{}, fbo = 0, vao = 0;
+  glGenTextures(4, textures);
+  const auto texture2d = [&](GLuint texture, const float* data) {
+    glBindTexture(GL_TEXTURE_2D, texture);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA32F, width, height, 0, GL_RGBA, GL_FLOAT, data);
+  };
+  glActiveTexture(GL_TEXTURE0);
+  texture2d(textures[0], input.data());
+  texture2d(textures[1], nullptr);
+  glGenFramebuffers(1, &fbo);
+  glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+  glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, textures[1], 0);
+  require(glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE, "precision RGBA32F FBO incomplete");
+  glBindTexture(GL_TEXTURE_2D, textures[0]);
+  glUniform1i(glGetUniformLocation(program, "uScene"), 0);
+  glUniform1i(glGetUniformLocation(program, "uRecipe"), 1);
+  glUniform3f(glGetUniformLocation(program, "uShaper"), profile->shaperScale,
+      1.0/std::log2(1.0+profile->shaperScale*profile->shaperMax), profile->shaperMax);
+  glUniform1i(glGetUniformLocation(program, "uFirmware"), profile->firmware);
+  glUniform1i(glGetUniformLocation(program, "uArriLogC4"), profile->arriLogC4);
+  if (profile->arriLogC4) {
+    const auto& m = filmkit::digital::kAwg4FromRec2020;
+    float columns[9];
+    for (int r = 0; r < 3; ++r) for (int c = 0; c < 3; ++c)
+      columns[3*c+r] = static_cast<float>(m[3*r+c]);
+    glUniformMatrix3fv(glGetUniformLocation(program, "uAwg4FromRec2020"), 1, GL_FALSE, columns);
+    const auto [a, b, offset, cut, slope] = filmkit::digital::kLogC4;
+    glUniform3f(glGetUniformLocation(program, "uLogC4"), a, b / 14.0, offset);
+    glUniform2f(glGetUniformLocation(program, "uLogC4Toe"), cut, slope);
+  }
+  glUniform1i(glGetUniformLocation(program, "uFirmwareCurve"), 2);
+  filmkit::digital::Options cpuOptions{0,0};
+  if (profile->firmware) {
+    cpuOptions.hasCameraTransform = true;
+    const float identity[] = {1,0,0,0,1,0,0,0,1};
+    glUniformMatrix3fv(glGetUniformLocation(program,"uWorkingToCamera"),1,GL_FALSE,identity);
+    GLint matrices[18]; std::copy(profile->matrices.begin(),profile->matrices.end(),matrices);
+    glUniform3iv(glGetUniformLocation(program,"uFirmwareA[0]"),3,matrices);
+    glUniform3iv(glGetUniformLocation(program,"uFirmwareB[0]"),3,matrices+9);
+    std::array<float,2048> curve; std::copy(profile->curve.begin(),profile->curve.end(),curve.begin());
+    glActiveTexture(GL_TEXTURE2);glBindTexture(GL_TEXTURE_2D,textures[3]);
+    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_NEAREST);
+    glTexImage2D(GL_TEXTURE_2D,0,GL_R32F,1024,2,0,GL_RED,GL_FLOAT,curve.data());
+  }
+  glGenVertexArrays(1, &vao);
+  glBindVertexArray(vao);
+  glViewport(0, 0, width, height);
+  glDisable(GL_BLEND);
+  glDisable(GL_DITHER);
+  for (GLint format : {GL_RGBA32F, GL_RGBA16F}) {
+    if (profile->firmware && format == GL_RGBA16F) continue;
+    glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_3D, textures[2]);
+    glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexImage3D(GL_TEXTURE_3D, 0, format, profile->firmware ? 2 : profile->side, profile->firmware ? 2 : profile->side, profile->firmware ? 2 : profile->side,
+        0, GL_RGBA, GL_FLOAT, profile->firmware ? nullptr : lut.data());
+    for (double ev : {0.0, -2.0, 2.0}) {
+      for (std::size_t i = 0; i < count; ++i) reference[i] = {input[4*i], input[4*i+1], input[4*i+2]};
+      require(filmkit::digital::renderSrgb(reference, width, height, {profile, cpuOptions}, ev, 4), "precision CPU reference failed");
+      glUniform1f(glGetUniformLocation(program, "uExposure"), std::exp2(profile->exposureEv + ev));
+      glDrawArrays(GL_TRIANGLES, 0, 3);
+      glReadPixels(0, 0, width, height, GL_RGBA, GL_FLOAT, output.data());
+      require(glGetError() == GL_NO_ERROR, "precision GL failure");
+      double maximum = 0, square = 0;
+      std::size_t changedCodes = 0;
+      for (std::size_t i = 0; i < sampleCount; ++i) for (int c = 0; c < 3; ++c) {
+        require(std::isfinite(output[4*i+c]), "non-finite GPU digital output");
+        const double delta = std::abs(output[4*i+c] - reference[i][c]);
+        maximum = std::max(maximum, delta);
+        square += delta*delta;
+        if (delta > 1e-5) ++changedCodes;
+      }
+      std::printf("DIGITAL_LUT format=%s side=%u samples=%zu ev=%.0f max=%.9g rms=%.9g max8bit=%.9g\n",
+          format == GL_RGBA32F ? "RGBA32F" : "RGBA16F", profile->side, sampleCount, ev,
+          maximum, std::sqrt(square/(sampleCount*3)), maximum*255);
+      std::printf("DIGITAL_QUANTIZATION changed_channels=%zu total_channels=%zu\n", changedCodes, sampleCount*3);
+      // Firmware floor is discontinuous: FP32 products exactly on a 14-bit threshold
+      // can select an adjacent code to FP64. Retain the original floor, quantify
+      // affected channels and reject differences beyond one encoded byte.
+      if (format == GL_RGBA32F) require(maximum < (profile->firmware ? 1.0001/255.0 : 0.00002),
+          "FP32 colour stage exceeded quantization tolerance");
+    }
+  }
+  glBindFramebuffer(GL_FRAMEBUFFER, 0);
+  glDeleteFramebuffers(1, &fbo);
+  glDeleteTextures(4, textures);
+  glDeleteVertexArrays(1, &vao);
+  glDeleteProgram(program);
+  std::puts("PASS digital direct-LUT precision");
+}
+
 int run(int argc, char** argv) {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   try {
@@ -279,6 +458,8 @@ int run(int argc, char** argv) {
     bool hdr = true, dft = true, timerOnly = false, allocationOnly = false, preview = false, warmup = false, covarianceCases = false;
     bool noShort = false, highlightCases = false, expectSourceWhite = false, edgeDump = false;
     bool stageSync = true, diagStats = false, aeHal = false, expectChroma = false, alignL1 = true;
+    bool spectralViewfinder = false, digitalLutCheck = false, digitalCacheCheck = false;
+    std::shared_ptr<const filmkit::digital::RenderParams> digitalRecipe;
     bool lensSwitchCases = false, tenBit = false, previewReinit = false;
     bool prefilterCases = false, concurrent = false, spektraGrain = false;
     bool singleRaw = false, spektraVulkan = false;
@@ -287,6 +468,10 @@ int run(int argc, char** argv) {
     int colorSmooth = -1, colorMedian = -1;
     float chromaGate = -1.f;
     double printEv = 0.0;
+    double digitalSharpRadius = .7, digitalSharpAmount = .35;
+    int m9Flags = 0, m9Level = 2, m9Iso = 0;
+    std::string digitalProfile, digitalTransform;
+    std::vector<std::pair<std::string, float>> digitalControls;
     std::string output = ".", rawDirectory, filmParamsFile, spektraProfile, spektraResponse;
     for (int i = 1; i < argc; ++i) {
       const std::string arg = argv[i];
@@ -314,6 +499,22 @@ int run(int argc, char** argv) {
       else if (arg == "--film-params" && i + 1 < argc) filmParamsFile = argv[++i];
       else if (arg == "--print-ev" && i + 1 < argc) printEv = std::stod(argv[++i]);
       else if (arg == "--single-raw") singleRaw = true;
+      else if (arg == "--spectral-viewfinder" || arg == "--digital-viewfinder") spectralViewfinder = true;
+      else if (arg == "--digital-lut-check") digitalLutCheck = true;
+      else if (arg == "--digital-control" && i + 2 < argc) {
+        const std::string key = argv[++i];
+        const float value = std::stof(argv[++i]);
+        require(std::isfinite(value), "nonfinite digital control");
+        digitalControls.emplace_back(key, value);
+      }
+      else if (arg == "--digital-cache-check") digitalCacheCheck = true;
+      else if (arg == "--digital-transform" && i + 1 < argc) digitalTransform = argv[++i];
+      else if (arg == "--m9-flags" && i + 1 < argc) m9Flags = std::stoi(argv[++i]);
+      else if (arg == "--m9-level" && i + 1 < argc) m9Level = std::stoi(argv[++i]);
+      else if (arg == "--m9-iso" && i + 1 < argc) m9Iso = std::stoi(argv[++i]);
+      else if (arg == "--digital" && i + 1 < argc) digitalProfile = argv[++i];
+      else if (arg == "--digital-sharp-radius" && i + 1 < argc) digitalSharpRadius = std::stod(argv[++i]);
+      else if (arg == "--digital-sharp-amount" && i + 1 < argc) digitalSharpAmount = std::stod(argv[++i]);
       else if (arg == "--spektrafilm-vulkan") spektraVulkan = true;
       else if (arg == "--scan-cam16" && i + 1 < argc) scanCam16 = argv[++i];
       else if (arg == "--spektrafilm-grain") spektraGrain = true;
@@ -383,6 +584,11 @@ int run(int argc, char** argv) {
     }
     const int surfaceSize = preview || syntheticFeedback ? size : 16;
     Egl egl(surfaceSize, surfaceSize, concurrent ? EGL_CONTEXT_PRIORITY_LOW_IMG : 0);
+    if (digitalLutCheck) {
+      require(!digitalProfile.empty(), "precision check requires --digital PROFILE");
+      checkDigitalLut(digitalProfile);
+      return EXIT_SUCCESS;
+    }
     if (allocationOnly) { checkAllocation(); return EXIT_SUCCESS; }
     if (timerOnly) { checkTimer(); return EXIT_SUCCESS; }
     filmkit::FilmParams params;
@@ -432,6 +638,55 @@ int run(int argc, char** argv) {
       renderer.setSpektrafilmProfile(std::move(recipe));
       params.engine_slot = filmkit::kSpektrafilmSlot;
       params.exposure_ev = .7f;
+    }
+    if (!digitalProfile.empty()) {
+      require(spektraProfile.empty() && !preview && !syntheticFeedback, "digital requires an independent RAW replay");
+      std::ifstream input(digitalProfile, std::ios::binary);
+      require(bool(input), "cannot open digital profile");
+      const std::vector<char> bytes(std::istreambuf_iterator<char>(input), {});
+      std::string error;
+      const auto loaded = filmkit::digital::loadProfile(std::as_bytes(std::span(bytes)), &error);
+      require(bool(loaded), "digital profile rejected: " + error);
+      auto recipe = std::make_shared<filmkit::digital::RenderParams>();
+      recipe->profile = loaded;
+      std::vector<double> options{1, digitalSharpRadius, digitalSharpAmount};
+      if (loaded->firmware) {
+        require(!digitalTransform.empty(), "FKM1 requires --digital-transform from same-frame calibration");
+        options.resize(12); options[0]=2;
+        std::ifstream matrix(digitalTransform);
+        for (int i=3;i<12;++i) require(bool(matrix>>options[i]) && std::isfinite(options[i]),"invalid FKM1 frame transform");
+        std::string extra; require(!(matrix>>extra),"extra FKM1 frame transform values");
+      }
+      if (m9Flags) {
+        require(loaded->firmware, "native options require FKM1");
+        options[0] = 3;
+        options.insert(options.end(), {double(m9Flags), double(m9Level), double(m9Iso)});
+      }
+      require(filmkit::digital::parseOptions(options, recipe->options), "digital options rejected");
+      digitalRecipe = recipe;
+      renderer.setDigitalProfile(std::move(recipe));
+      params.engine_slot = filmkit::kDigitalSlot;
+    }
+    if (!digitalProfile.empty()) { params.exposure_ev = 0; params.zebra_thr = 0; }
+    for (const auto& [key, value] : digitalControls) {
+      const std::pair<const char*, float*> fields[]{
+        {"contrast", &params.contrast}, {"highlights", &params.highlights},
+        {"shadows", &params.shadows}, {"whites", &params.whites}, {"blacks", &params.blacks},
+        {"clarity", &params.clarity}, {"sat_shadow", &params.sat_shadow},
+        {"sat_mid", &params.sat_mid}, {"sat_high", &params.sat_high},
+        {"split_warm", &params.split_warm}, {"split_cool", &params.split_cool},
+        {"monochrome", &params.monochrome}, {"fade", &params.fade},
+        {"grain_amount", &params.grain_amount}, {"grain_size", &params.grain_size},
+        {"grain_midtone_bias", &params.grain_midtone_bias}, {"grain_pivot", &params.grain_pivot},
+        {"vignette_strength", &params.vignette_strength}, {"vignette_radius", &params.vignette_radius},
+        {"vignette_feather", &params.vignette_feather}, {"halation_strength", &params.halation_strength},
+        {"halation_threshold", &params.halation_threshold}, {"halation_radius", &params.halation_radius},
+        {"halation_warmth", &params.halation_warmth}, {"glow_strength", &params.glow_strength},
+        {"glow_radius", &params.glow_radius}, {"glow_threshold", &params.glow_threshold},
+      };
+      bool found = false;
+      for (const auto& [name, field] : fields) if (key == name) { *field = value; found = true; break; }
+      require(found, "unknown digital control");
     }
     std::printf("STAGE renderer.init\n");
     const auto initStart = std::chrono::steady_clock::now();
@@ -619,6 +874,81 @@ int run(int argc, char** argv) {
       std::printf("CASE capture=%d noiseShot=%.9f pc3d=%.1f\n", capture, noise[0], params.pc3d);
     }
     std::vector<uint8_t> rgba;
+    if (spectralViewfinder) {
+      require(single && (!spektraProfile.empty() || !digitalProfile.empty()), "viewfinder requires single RAW and recipe");
+      const int rot = (rotation + 1) % 4;
+      const int dstW = rot % 2 ? height : width;
+      const int dstH = rot % 2 ? width : height;
+      const int side = std::max(dstW, dstH);
+      const int outW = 720 * dstW / side, outH = 720 * dstH / side;
+      const auto t0 = Clock::now();
+      require(renderer.drawSpectralViewfinder(raw[0].data(), width, height, strides[0], cfa,
+              black, white, neutral, ccm, lsc.empty() ? nullptr : lsc.data(), lscCols, lscRows,
+              params, dstW, dstH, rot, 1.f, false, &rgba), "viewfinder draw failed");
+      require(rgba.size() == static_cast<size_t>(outW) * outH * 4, "viewfinder dimensions");
+      if (digitalCacheCheck) {
+        require(bool(digitalRecipe), "digital cache check requires FKD1");
+        const auto original = rgba;
+        const auto draw = [&]() {
+          return renderer.drawSpectralViewfinder(raw[0].data(), width, height, strides[0], cfa,
+              black, white, neutral, ccm, lsc.empty() ? nullptr : lsc.data(), lscCols, lscRows,
+              params, dstW, dstH, rot, 1.f, false, &rgba);
+        };
+        const auto originalParams = params;
+        params.highlights = -.4f; params.shadows = .4f;
+        params.grain_amount = 40.f; params.grain_pivot = .4f;
+        params.halation_strength = .8f; params.glow_strength = .8f;
+        require(draw() && rgba != original, "digital style controls did not execute");
+        params = originalParams;
+        require(draw() && rgba == original, "restored digital style retained stale state");
+        auto changedProfile = std::make_shared<filmkit::digital::Profile>(*digitalRecipe->profile);
+        if (changedProfile->firmware) {
+          // Another valid monotone curve, to exercise texture identity/cache invalidation.
+          for (auto& v : changedProfile->curve) v=static_cast<uint8_t>(std::floor(double(v)*v/255.0));
+        } else for (auto& rgb : changedProfile->lut) for (auto& value : rgb) value = 1.0 - value;
+        auto changed = std::make_shared<filmkit::digital::RenderParams>(*digitalRecipe);
+        changed->profile = changedProfile;
+        renderer.setDigitalProfile(changed);
+        require(draw() && rgba != original, "profile switch reused stale LUT");
+        renderer.setDigitalProfile(digitalRecipe);
+        require(draw() && rgba == original, "restored profile differs");
+        if (digitalRecipe->profile->firmware) {
+          auto whiteChanged = std::make_shared<filmkit::digital::RenderParams>(*digitalRecipe);
+          whiteChanged->options.workingToCamera[0] *= 0.9;
+          renderer.setDigitalProfile(whiteChanged);
+          require(draw() && rgba != original, "same profile reused stale frame transform");
+          renderer.setDigitalProfile(digitalRecipe);
+          require(draw() && rgba == original, "restored frame transform differs");
+        }
+        auto sharpened = std::make_shared<filmkit::digital::RenderParams>(*digitalRecipe);
+        sharpened->options.sharpRadius = 3.0;
+        sharpened->options.sharpAmount = 1.0;
+        renderer.setDigitalProfile(sharpened);
+        require(draw() && rgba != original, "preview spatial sharpening did not execute");
+        renderer.setDigitalProfile({});
+        require(!draw(), "missing digital profile reused previous image");
+        renderer.setDigitalProfile(digitalRecipe);
+        renderer.release();
+        require(renderer.init() && draw() && rgba == original, "preview reinit lost digital recipe");
+        std::puts("PASS digital profile switch, spatial sharpening, failed-profile isolation and reinit");
+      }
+      auto low = 255, high = 0;
+      for (size_t i = 0; i < rgba.size(); i += 4) {
+        low = std::min(low, int(rgba[i]));
+        high = std::max(high, int(rgba[i]));
+        require(rgba[i + 3] == 255, "viewfinder alpha");
+      }
+      require(high - low > 16, "viewfinder contrast");
+      const size_t stride = outW * 4;
+      for (int y = 0; y < outH / 2; ++y) {
+        auto first = rgba.begin() + y * stride;
+        std::swap_ranges(first, first + stride, rgba.begin() + (outH - 1 - y) * stride);
+      }
+      save(output + "/render.rgba", rgba.data(), rgba.size());
+      std::printf("PASS spectral viewfinder %dx%d %.3fms low=%d high=%d\n",
+                  outW, outH, ms(Clock::now() - t0), low, high);
+      continue;
+    }
     auto resolveCount = [&]() {
       const auto log = filmkit::Logger::instance().recentLines(1000);
       size_t count = 0, pos = 0;
@@ -717,9 +1047,9 @@ int run(int argc, char** argv) {
     if (lensSwitchCases)
       require(sum / (size_t(width) * height * 3) > 10.,
               "known bright lens-switch fixture became black (dither is not image signal)");
-    if (!spektraProfile.empty()) {
+    if (!spektraProfile.empty() || !digitalProfile.empty()) {
       std::vector<uint8_t> gainmap;
-      require(renderer.readGainmap(&gainmap) && !gainmap.empty(), "Spektrafilm HDR gainmap unavailable");
+      require(renderer.readGainmap(&gainmap) && !gainmap.empty(), "RAW recipe HDR gainmap unavailable");
       save(output + "/render.gainmap", gainmap.data(), gainmap.size());
       if (repeat > 1 || covarianceCases || highlightCases || lensSwitchCases)
         save(output + "/case-" + std::to_string(capture) + ".gainmap", gainmap.data(), gainmap.size());

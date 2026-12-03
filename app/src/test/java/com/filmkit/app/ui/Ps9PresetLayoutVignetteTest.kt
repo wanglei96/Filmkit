@@ -159,36 +159,22 @@ class Ps9PresetLayoutVignetteTest {
         }
     }
 
-    /**
-     * ★ **引擎端核对**（用户："不要只调数字掩盖引擎问题"）：源码哨兵证明 `[66] = −1.0` 确实
-     * 是**最大暗角**，且没有第二处更严的钳制把强度压回去。
-     *
-     * 三处证据（都在 `core/engine/src/render/FrameRenderer.cpp`）：
-     *  1. CPU 下发：`std::clamp(p.vignette_strength, -1.0f, 0.0f)` ⇒ 引擎**接受** −1，且不接受更负；
-     *  2. shader 门控：`if (uVigBrightness < 0.0)` ⇒ `[66] = 0` 整段跳过（关 = 零成本）；
-     *  3. shader 公式：`c *= (1.0 + vw * uVigBrightness)` ⇒ `vw = 1` 处增益 = `1 + (−1) = 0`
-     *     （角落压到全黑）—— 量程内没有比它更暗的写法。
+    /** Verifies the UI slot contract and the shared native dispatch.
+     * Actual attenuation across the frame is checked by check-style-passthrough.py.
      */
     @Test
     fun engineSourceConfirmsMinusOneIsTheStrongestVignetteThePipelineAccepts() {
         assertTrue(
             "① CPU 侧把 [66] 夹到 −1..0（引擎接受的量程就是这个）",
-            engine.contains("std::clamp(p.vignette_strength, -1.0f, 0.0f)"),
+            engine.contains("std::clamp(-p.vignette_strength, 0.f, 1.f)"),
         )
-        assertEquals(
-            "① 两条链路（passStyle / passOutput）都要夹 —— 少一条就会有链路接受越界值",
-            2,
-            Regex("""std::clamp\(p\.vignette_strength, -1\.0f, 0\.0f\)""").findAll(engine).count(),
-        )
+        assertEquals("取景和成片都用同一个暗角参数下发函数",
+            2, Regex("bindVignette\\(w, h, p,").findAll(engine).count())
         assertTrue("② shader 门控：>= 0 ⇒ 整段跳过（关 = 零成本旁路）", engine.contains("if (uVigBrightness < 0.0)"))
         assertTrue(
-            "③ shader 公式：角落权重 1 处增益 = 1 + uVigBrightness ⇒ −1 时归零（量程内最暗）",
-            engine.contains("c *= (1.0 + vw * uVigBrightness);"),
-        )
-        assertTrue(
             "③ 半径 / 羽化也要在（暗角形状由 [67][68] 决定，它们没有被本次改动碰过）",
-            engine.contains("std::clamp(p.vignette_radius, 0.0f, 200.0f)") &&
-                engine.contains("std::max(p.vignette_feather, 100.0f / vig_min)"),
+            engine.contains("std::clamp(p.vignette_radius, 0.f, 200.f)") &&
+                engine.contains("std::clamp(p.vignette_feather, 0.f, 200.f)"),
         )
         // Kotlin 侧的读写往返：UI 1.0 ↔ 槽位 −1.0（写进去读回来是同一个数，没有二次换算）
         val param = CAMERA_TUNABLE_SLOT_PARAM.getValue(VIGNETTE_LEVEL_PARAM.slot)

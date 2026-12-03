@@ -40,6 +40,9 @@ const EngineEntry kEngines[kEngineCount] = {
     // to the complete native negative/paper/scanner renderer before passFilm.
     {2, "spektrafilm", "SceneLinearRec2020", ExposureDomain::kLinear, 0.0f,
      nullptr, nullptr, kFsSigmoidDef, kFsSigmoidMain},
+    // RAW preview and stills dispatch to the independent FKD1 renderer.
+    {3, "digital", "SceneLinearRec2020", ExposureDomain::kLinear, 0.0f,
+     nullptr, nullptr, kFsSigmoidDef, kFsSigmoidMain},
 };
 
 }  // namespace

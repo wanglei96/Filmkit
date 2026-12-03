@@ -520,6 +520,30 @@ internal val LutStrengthParam = EditorParam(
  */
 internal val TextureParams: List<EditorParam> = listOf(
     EditorParam(
+        key = "grainAmount", label = "颗粒 · 强度", icon = Icons.Outlined.BlurOn,
+        range = 0f..100f, pivot = 0f, format = { "%.0f".format(it) },
+        read = { if (it[26].isFinite()) it[26].toFloat().coerceIn(0f, 100f) else 0f },
+        write = { p, v -> p[26] = v.coerceIn(0f, 100f).toDouble() },
+    ),
+    EditorParam(
+        key = "grainSize", label = "颗粒 · 尺寸", icon = Icons.Outlined.BlurOn,
+        range = 20f..6400f, pivot = 400f, format = { "ISO %.0f".format(it) },
+        read = { if (it[27].isFinite()) it[27].toFloat().coerceIn(20f, 6400f) else 400f },
+        write = { p, v -> p[27] = v.coerceIn(20f, 6400f).toDouble() },
+    ),
+    EditorParam(
+        key = "grainMidtone", label = "颗粒 · 中间调偏置", icon = Icons.Outlined.BlurOn,
+        range = 0f..100f, pivot = 100f, format = { "%.0f".format(it) },
+        read = { if (it[60].isFinite()) it[60].toFloat().coerceIn(0f, 100f) else 100f },
+        write = { p, v -> p[60] = v.coerceIn(0f, 100f).toDouble() },
+    ),
+    EditorParam(
+        key = "grainPivot", label = "颗粒 · 枢轴", icon = Icons.Outlined.BlurOn,
+        range = 0f..1f, pivot = 0f, format = { formatDecimals2(it) },
+        read = { if (it[61].isFinite()) it[61].toFloat().coerceIn(0f, 1f) else 0f },
+        write = { p, v -> p[61] = v.coerceIn(0f, 1f).toDouble() },
+    ),
+    EditorParam(
         key = "vigStrength", label = "暗角 · 强度", icon = Icons.Outlined.Vignette,
         range = 0f..1f, pivot = 0f,
         format = { formatZero100(it) },
@@ -528,14 +552,14 @@ internal val TextureParams: List<EditorParam> = listOf(
     ),
     EditorParam(
         key = "vigRadius", label = "暗角 · 半径", icon = Icons.Outlined.RadioButtonUnchecked,
-        range = 0f..2f, pivot = 0.8f,
+        range = 0f..2f, pivot = 0f,
         format = { formatZero200(it) },
         read = { vigRadiusUi(it[67]) },
         write = { p, v -> p[67] = vigRadiusSlot(v) },
     ),
     EditorParam(
         key = "vigFeather", label = "暗角 · 羽化", icon = Icons.Outlined.BlurOn,
-        range = 0f..2f, pivot = 0.5f,
+        range = 0f..2f, pivot = 1.3f,
         format = { formatZero200(it) },
         read = { vigFeatherUi(it[68]) },
         write = { p, v -> p[68] = vigFeatherSlot(v) },
@@ -661,29 +685,8 @@ internal fun EditorSlider(
 // 读写全部来自 [EditorParam] 自己（照抄一份 = 两份必然漂移的真相，正是本卡要消灭的东西）。
 // ─────────────────────────────────────────────────────────────────────────────
 
-/**
- * 拍照链路读、但**当前没有滑杆**的槽（编辑器参数面板也没提供 ⇒ 只读 + 标注）。
- *
- * 逐条来源（`CameraStyleWhitelistTest` 的白名单里确实有它们）：
- *  - 颗粒 `[26]` 强度 / `[27]` 尺寸 / `[60]` 中间调偏置 / `[61]` 枢轴（E4-3 引擎已实现，
- *    但 E2 系列参数面板从未给它滑杆）。
- *
- * **PS-10 从本集合移除了 filmic 黑白点 `[37]` / `[38]`**（它们已在 `AdjustParams` 里有了
- * 滑杆 ⇒ 进 [CAMERA_TUNABLE_SLOT_PARAM]）。这两个槽**拍照链路真的读**
- * （`FrameRenderer.cpp` 的 `updateFilmicEV(..., p.filmic_black_ev, p.filmic_white_ev, ...)`）
- * ⇒ 属于"可调"，不再欠账。
- *
- * 这是**既有欠账**的如实标注（"拍照生效 · 暂无滑杆"）而不是造一条没有引擎语义对应的
- * 假滑杆；将来给颗粒补滑杆时，**删掉本集合里的对应项 + 在 [CAMERA_TUNABLE_SLOT_PARAM] 里
- * 加一行**即可（`CameraPresetEditTest` 会要求两处同步）。
- *
- * ★ 引擎插槽重构（阶段 1）：`[98]` 引擎插槽**不进本集合** —— 它不是**参数**（是"选哪个
- * 引擎"；阶段 3 的切换入口是**引擎选择面**，见 `docs/engine-slots-design.md` §8），而本
- * 集合的语义是"**是参数、但暂无滑杆**"。它不出现在参数面板靠的是**另一侧**过滤：`[98]`
- * 属于 `CAMERA_PATH_SLOTS`（`passFilm` 读它做非 0 降级判据）⇒ `fullEditReadonlySlots()`
- * 的 `includedSlots.filter { it !in CAMERA_PATH_SLOTS }` 不会把它带进只读组。
- */
-internal val CAMERA_NO_SLIDER_SLOTS: Set<Int> = setOf(26, 27, 60, 61)
+/** 拍照链路中尚无滑杆的参数；颗粒四项现已补齐。 */
+internal val CAMERA_NO_SLIDER_SLOTS: Set<Int> = emptySet()
 
 /**
  * 槽位 → 参数表的项（**拍照界面可拖的槽 = [CAMERA_PATH_SLOTS] − [CAMERA_NO_SLIDER_SLOTS]
@@ -720,6 +723,8 @@ internal val CAMERA_TUNABLE_SLOT_PARAM: Map<Int, EditorParam> = buildMap {
     bind("clarity", 78)
     bind("temp", 88); bind("tint", 89)
     bind("highlights", 90); bind("shadows", 91); bind("whites", 92); bind("blacks", 93)
+    bind("grainAmount", 26); bind("grainSize", 27)
+    bind("grainMidtone", 60); bind("grainPivot", 61)
     // 胶片质感：暗角 / 光晕 / 柔光
     bind("vigStrength", 66); bind("vigRadius", 67); bind("vigFeather", 68)
     bind("haloStrength", 62); bind("haloThreshold", 63); bind("haloRadius", 64); bind("haloWarmth", 65)

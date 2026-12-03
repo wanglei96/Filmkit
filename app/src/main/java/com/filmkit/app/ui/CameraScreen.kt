@@ -146,13 +146,20 @@ import com.filmkit.app.camera.BuiltinPresets
 import com.filmkit.app.camera.CAMERA_STANDARD_PRESET_ID
 import com.filmkit.app.camera.CameraController
 import com.filmkit.app.camera.EditorPreset
+import com.filmkit.app.camera.EngineScope
+import com.filmkit.app.camera.DigitalCameraAssets
+import com.filmkit.app.camera.DigitalCameraSettings
+import com.filmkit.app.camera.SpektrafilmAssets
+import com.filmkit.app.camera.SpektrafilmSettings
+import com.filmkit.app.camera.SPEKTRAFILM_VULKAN_PREF
 import com.filmkit.app.camera.PresetLutAction
 import com.filmkit.app.camera.PresetStore
 import com.filmkit.app.camera.RenderClient
 import com.filmkit.app.camera.StillRenderClient
 import com.filmkit.app.camera.cameraPresetParams
 import com.filmkit.app.camera.effectivePresetEvOffset
-import com.filmkit.app.camera.mergePresets
+import com.filmkit.app.camera.PresetOrder
+import com.filmkit.app.camera.isPresetLibraryChange
 import com.filmkit.app.camera.presetDeletable
 import com.filmkit.app.camera.presetEvOffset
 import com.filmkit.app.camera.presetFilmicEvOf
@@ -200,6 +207,7 @@ fun CameraScreen(
     /** 点「处理中」占位：进查看页显示处理中，完成后原地变图 */
     onOpenPendingPhoto: () -> Unit = {},
     onRegisterVolume: ((() -> Unit)?) -> Unit = {},
+    isVisible: () -> Boolean = { true },
 ) {
     val context = LocalContext.current
     val androidView = LocalView.current
@@ -325,6 +333,7 @@ fun CameraScreen(
         }
     }
     var gridOn by rememberSaveable { mutableStateOf(prefs.getBoolean("grid", false)) }
+    var aiCompositionOn by rememberSaveable { mutableStateOf(prefs.getBoolean("ai_composition", false)) }
     var levelOn by rememberSaveable { mutableStateOf(prefs.getBoolean("level", false)) }
     // 过曝提示（斑马纹）：拍摄相关开关，按约定放快捷设置（不进设置页）
     var zebraOn by rememberSaveable { mutableStateOf(prefs.getBoolean("zebra", true)) }
@@ -356,6 +365,9 @@ fun CameraScreen(
     var mfOn by rememberSaveable { mutableStateOf(false) } // 手动对焦（会话内）
     var mfDiopter by rememberSaveable { mutableFloatStateOf(0f) }
     var focusMark by remember { mutableStateOf<Pair<Float, Float>?>(null) }
+    var compositionSubject by remember { mutableStateOf<Pair<Float, Float>?>(null) }
+    var compositionSubjectView by remember { mutableStateOf<String?>(null) }
+    var compositionCancelGeneration by remember { mutableLongStateOf(0L) }
     var focusLocked by remember { mutableStateOf(false) }
     var showLockHint by remember { mutableStateOf(false) }
     var liveIso by remember { mutableIntStateOf(0) }
@@ -405,13 +417,21 @@ fun CameraScreen(
     var photoUri by remember {
         mutableStateOf(prefs.getString("last_photo_uri", null)?.let { android.net.Uri.parse(it) })
     }
-    fun spectralTitle(): String {
-        val settings = com.filmkit.app.camera.SpektrafilmSettings.read(prefs)
-        return com.filmkit.app.camera.SpektrafilmAssets.catalog(context).firstOrNull {
-            it.film == settings.film && (it.positive || it.paper == settings.paper)
+    val currentCapture = paramOverrides.forPreset(selectedPreset)?.capture ?: selectedPreset.capture
+    var spectralDefaults by remember { mutableStateOf(SpektrafilmSettings.read(prefs)) }
+    var savedLutStrength by remember { mutableStateOf(prefs.getFloat("lut_strength", 1f)) }
+    var digitalDefaults by remember { mutableStateOf(DigitalCameraSettings.read(prefs)) }
+    val currentDigital = currentCapture.digital ?: digitalDefaults
+    val digitalTitle = remember(currentDigital.id) {
+        runCatching { DigitalCameraAssets.catalog(context).firstOrNull { it.id == currentDigital.id }?.name }
+            .getOrNull() ?: currentDigital.id
+    }
+    val currentSpectral = currentCapture.spectral ?: spectralDefaults
+    val spektrafilmTitle = remember(currentSpectral.film, currentSpectral.paper) {
+        SpektrafilmAssets.catalog(context).firstOrNull {
+            it.film == currentSpectral.film && (it.positive || it.paper == currentSpectral.paper)
         }?.title.orEmpty()
     }
-    var spektrafilmTitle by remember { mutableStateOf(spectralTitle()) }
     // ★ 2026-11-13：**相册删除要立刻反映到胶卷位**。
     // 相册/大图自 0.13.44 起是覆盖层、相机页常驻不销毁 ⇒ 删掉最后一张时 `dropLastPhotoUri`
     // 虽然清了 prefs，本地 state 仍指着那张已删除的 URI：缩略图退化成占位，点开走
@@ -420,7 +440,21 @@ fun CameraScreen(
     // `LaunchedEffect(photoUri)` 的既有回落逻辑会把相册最新一张顶上来（v0.12.36 的行为）。
     DisposableEffect(prefs) {
         val l = SharedPreferences.OnSharedPreferenceChangeListener { p, key ->
-            if (key?.startsWith("spektra_") == true) spektrafilmTitle = spectralTitle()
+            if (isPresetLibraryChange(key)) {
+                presets = BuiltinPresets.forCamera(context, prefs)
+                builtinOverrides = BuiltinOverrides.load(prefs)
+            }
+            if (key?.startsWith("spektra_") == true && key != SPEKTRAFILM_VULKAN_PREF) {
+                spectralDefaults = SpektrafilmSettings.read(prefs)
+                controller.onRawPreviewRecipeChanged()
+            } else if (key?.startsWith("digital_") == true) {
+                digitalDefaults = DigitalCameraSettings.read(prefs)
+                controller.onRawPreviewRecipeChanged()
+            } else if (key == "engine_override") {
+                controller.onRawPreviewRecipeChanged()
+            } else if (key == "lut_strength") {
+                savedLutStrength = p.getFloat("lut_strength", 1f)
+            }
             if (key == "last_photo_uri") {
                 val next = p.getString("last_photo_uri", null)?.let { android.net.Uri.parse(it) }
                 if (next != photoUri) photoUri = next
@@ -473,13 +507,18 @@ fun CameraScreen(
         }
     }
 
-    fun doCapture() {
+    fun showCaptureFeedback() {
         androidView.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
         captureTick++
         pendingBaseUri = photoUri
         shotPending = true
         flyBitmap = null
         grabPreviewFrame()
+    }
+
+    fun doCapture() {
+        compositionCancelGeneration++
+        showCaptureFeedback()
         controller.capture()
     }
 
@@ -661,7 +700,7 @@ fun CameraScreen(
         // 判据读枚举属性（[PresetLutAction.clearsCurrentLut]），不在 UI 里重写一遍 —— 单测
         // 断言该属性就等于断言这里的行为。
         if (action.clearsCurrentLut) clearCameraLut()
-        controller.setFilmParams(cameraPresetParams(p), evOffset, presetFilmicEvOf(p.slots))
+        controller.setFilmParams(cameraPresetParams(p), evOffset, presetFilmicEvOf(p.slots), p.capture)
         when (action) {
             PresetLutAction.APPLY -> lutEntry?.let { lutPending = it }
             // 裁决 ②：清空 + 明确提示。文案必须说清"当前 LUT 已被清掉"—— 只说"已不在库中"
@@ -736,7 +775,27 @@ fun CameraScreen(
             cameraPresetParams(selectedPreset, values, removed),
             effectivePresetEvOffset(selectedPreset.slots, values, removed),
             presetFilmicEvOf(selectedPreset.slots, values, removed),
+            mine?.capture ?: selectedPreset.capture,
         )
+    }
+
+    fun withSavedCapture(p: EditorPreset, overrides: CameraParamOverrides?): EditorPreset {
+        val capture = overrides?.capture ?: p.capture
+        val slot = cameraPresetParams(p)[ENGINE_SLOT].toInt()
+        val effective = effectiveEngineSlotOf(prefs, slot)
+        val spectral = if (slot == EngineScope.SPEKTRAFILM_SLOT || effective == EngineScope.SPEKTRAFILM_SLOT) {
+            capture.spectralOf(prefs)
+        } else capture.spectral
+        val digital = if (slot == EngineScope.DIGITAL_SLOT || effective == EngineScope.DIGITAL_SLOT) {
+            capture.digitalOf(prefs)
+        } else capture.digital
+        return p.copy(capture = capture.copy(spectral = spectral, digital = digital))
+    }
+
+    fun usesProfileControls(p: EditorPreset): Boolean {
+        val slot = cameraPresetParams(p)[ENGINE_SLOT].toInt()
+        return EngineScope.usesRawProfile(slot) ||
+            EngineScope.usesRawProfile(effectiveEngineSlotOf(prefs, slot))
     }
 
     /**
@@ -748,13 +807,10 @@ fun CameraScreen(
      * 覆盖层而不是"把内置写进 PresetStore"的三条理由（详见 `BuiltinPresets.kt` 的 KDoc）：
      * ① 版本升级后未被改过的内置跟着更新；② 改过的保留用户版本；③「恢复默认」= 删覆盖。
      *
-     * 写完统一用 [BuiltinPresets.all] 重新加载（**唯一列表源**：用户预设 + 出厂内置 + 覆盖层）
-     * —— 与 P-2c 立的纪律一致（任何一处直接赋 `PresetStore` 的返回值都会让内置三条消失）。
+     * 保存后由预设库监听器刷新三个界面。
      */
     fun persistPreset(next: EditorPreset) {
         if (presetDeletable(next)) PresetStore.upsert(prefs, next) else BuiltinOverrides.save(prefs, next)
-        builtinOverrides = BuiltinOverrides.load(prefs)
-        presets = BuiltinPresets.forCamera(context, prefs)
     }
 
     /**
@@ -782,7 +838,13 @@ fun CameraScreen(
             now = now,
             salt = Random.nextInt(),
         )
-        persistPreset(p)
+        val saved = withSavedCapture(p, mine)
+        val capture = saved.capture
+        persistPreset(saved.copy(
+            lutId = if (usesProfileControls(saved)) null else saved.lutId,
+            lutStrength = if (usesProfileControls(saved)) 1.0 else saved.lutStrength,
+            capture = capture.copy(mfnr = capture.mfnrOf(prefs), hdr = capture.hdrOf(prefs)),
+        ))
         EngineBridge.nativeAppendLog(
             EngineBridge.LEVEL_INFO, "app", "camera.preset.save",
             kv(
@@ -808,9 +870,13 @@ fun CameraScreen(
         val next = p.copy(
             slots = cameraPresetSlotsFor(p, mine?.values ?: emptyMap(), mine?.removed ?: emptySet()),
         )
-        persistPreset(next)
+        val saved = withSavedCapture(next, mine)
+        persistPreset(saved)
         // 改的是当前生效那条 ⇒ 顶栏与后续保存都该看到新对象（画面与相机参数不动）
-        if (selectedPreset.id == next.id) selectedPreset = next
+        if (selectedPreset.id == saved.id) {
+            selectedPreset = saved
+            previewCameraParams(null)
+        }
         EngineBridge.nativeAppendLog(
             EngineBridge.LEVEL_INFO, "app", "camera.preset.save_slots",
             kv(
@@ -833,19 +899,20 @@ fun CameraScreen(
      * 内置预设同样可存（用户 2026-10-11 拍板"内置可以改，只禁删"）：分流在 [persistPreset]。
      */
     fun saveCameraFullEdit(p: EditorPreset, overrides: CameraParamOverrides?) {
-        saveCameraPresetSlots(p, overrides)
-        // 上面刚写过库 ⇒ 列表已刷新；按 id 取**最新**对象（拿旧对象继续写会把上一次的结果覆盖回去）
-        val target = fullEditSaveTarget(p, presets)
-        val strength = prefs.getFloat("lut_strength", 1f).toDouble()
-        if (fullEditLutChanged(target, lutId, strength)) {
-            val (id, s) = fullEditLutFields(lutId, strength)
-            persistPreset(target.copy(lutId = id, lutStrength = s))
-        }
+        val mine = overrides.forPreset(p)
+        val edited = withSavedCapture(p.copy(
+            slots = cameraPresetSlotsFor(p, mine?.values ?: emptyMap(), mine?.removed ?: emptySet()),
+        ), mine)
+        val (id, strength) = fullEditLutFields(lutId, savedLutStrength.toDouble())
+        val target = if (usesProfileControls(edited)) edited else edited.copy(lutId = id, lutStrength = strength)
+        persistPreset(target)
+        selectedPreset = target
+        previewCameraParams(null)
         EngineBridge.nativeAppendLog(
             EngineBridge.LEVEL_INFO, "app", "camera.preset.save_full",
             kv(
                 "id" to target.id, "name" to target.name, "builtin" to !presetDeletable(target),
-                "slots" to target.slots.size, "lut" to (lutId ?: ""), "lutStrength" to strength,
+                "slots" to target.slots.size, "lut" to (target.lutId ?: ""), "lutStrength" to target.lutStrength,
             ),
         )
     }
@@ -864,14 +931,20 @@ fun CameraScreen(
      */
     fun updateCameraPreset(p: EditorPreset, overrides: CameraParamOverrides?) {
         val mine = overrides.forPreset(p)
-        val next = updatedCameraPreset(
+        val edited = withSavedCapture(updatedCameraPreset(
             p,
             cameraPresetParams(selectedPreset, mine?.values ?: emptyMap(), mine?.removed ?: emptySet()),
             lutId,
             prefs.getFloat("lut_strength", 1f).toDouble(),
-        )
+        ).copy(capture = currentCapture), null)
+        val next = if (usesProfileControls(edited)) {
+            edited.copy(lutId = p.lutId, lutStrength = p.lutStrength)
+        } else edited
         persistPreset(next)
-        if (selectedPreset.id == next.id) selectedPreset = next
+        if (selectedPreset.id == next.id) {
+            selectedPreset = next
+            previewCameraParams(null)
+        }
         EngineBridge.nativeAppendLog(
             EngineBridge.LEVEL_INFO, "app", "camera.preset.update",
             kv("id" to next.id, "builtin" to !presetDeletable(next), "slots" to next.slots.size, "lut" to (next.lutId ?: "")),
@@ -902,9 +975,7 @@ fun CameraScreen(
     fun restoreBuiltinPreset(p: EditorPreset) {
         if (presetDeletable(p)) return         // 只有内置有出厂定义
         BuiltinOverrides.clear(prefs, p.id)
-        builtinOverrides = BuiltinOverrides.load(prefs)
-        presets = BuiltinPresets.forCamera(context, prefs)
-        val restored = presets.firstOrNull { it.id == p.id } ?: return
+        val restored = BuiltinPresets.forCamera(context, prefs).firstOrNull { it.id == p.id } ?: return
         if (selectedPreset.id == restored.id) applyCameraPreset(restored)
         EngineBridge.nativeAppendLog(
             EngineBridge.LEVEL_INFO, "app", "camera.preset.restore",
@@ -935,9 +1006,7 @@ fun CameraScreen(
      */
     fun deleteCameraPreset(p: EditorPreset) {
         if (!presetDeletable(p)) return
-        // delete 已写库 ⇒ 直接用 forCamera 重读（保持「标准 + 覆盖层」,不要退回 load()）
         PresetStore.delete(prefs, p.id)
-        presets = BuiltinPresets.forCamera(context, prefs)
         EngineBridge.nativeAppendLog(
             EngineBridge.LEVEL_INFO, "app", "camera.preset.delete",
             kv("id" to p.id, "name" to p.name, "stillSelected" to (p.id == selectedPreset.id)),
@@ -961,6 +1030,7 @@ fun CameraScreen(
             cameraPresetParams(selectedPreset),
             presetEvOffset(selectedPreset.slots),
             presetFilmicEvOf(selectedPreset.slots),
+            selectedPreset.capture,
         )
         controller.setShutterSound(soundOn)
         if (!evAuto) controller.setEv(ev)
@@ -1260,6 +1330,7 @@ fun CameraScreen(
         "XPAN" -> if (portrait) 24f / 65f else 65f / 24f
         else -> if (portrait) 3f / 4f else 4f / 3f
     }
+    val currentGuideAspect by rememberUpdatedState(guideAspect)
     // 成片裁切比例：跟随**设备姿态**（orientationStep 0/2=竖、1/3=横），不看窗口
     val posturePortrait = controller.orientationStep % 2 == 0
     val captureAspectValue = when (aspect) {
@@ -1270,6 +1341,44 @@ fun CameraScreen(
     LaunchedEffect(captureAspectValue) {
         controller.setCaptureAspect(captureAspectValue)
     }
+
+    val compositionActive = aiCompositionOn && isVisible() && resumed && !quickOpen && !lutOpen && !fullEditOpen &&
+        !zoomGestureActive && !wheelActive
+    val composition = if (aiCompositionOn) {
+        rememberAiComposition(
+            active = compositionActive,
+            cancelGeneration = compositionCancelGeneration,
+            allowed = {
+                isVisible() && resumed && !quickOpen && !lutOpen && !fullEditOpen &&
+                    !zoomGestureActive && !wheelActive
+            },
+            cancellationNow = { compositionCancelGeneration },
+            view = { previewSv.get() },
+            frameKey = {
+                controller.compositionFrameKey().let {
+                    "$it/$guideAspect/$compositionSubjectView/$compositionSubject"
+                }
+            },
+            frameTime = controller::compositionFrameTimestampMs,
+            subject = {
+                compositionSubject.takeIf {
+                    compositionSubjectView == "${controller.compositionViewGeneration()}/$guideAspect"
+                }
+            },
+            camera = controller::compositionCameraState,
+            clampZoom = controller::clampCompositionZoomEquiv,
+            zoomTo = { target ->
+                controller.setZoomEquiv(target)
+                zoomEquiv = controller.currentZoomEquiv()
+                focalBase = controller.currentLensEquiv()
+            },
+            capture = {
+                val accepted = controller.tryCompositionCapture()
+                if (accepted) showCaptureFeedback()
+                accepted
+            },
+        )
+    } else null
 
     // 底部不留白：只让出状态栏，内容延伸到手势条之下；悬浮窗浮于整机上层（不受取景框约束）
     Box(Modifier.fillMaxSize()) {
@@ -1344,9 +1453,9 @@ fun CameraScreen(
             ) { quickOpen = !quickOpen }
         }
 
-        if (controller.compositionPreviewOnly) {
+        if (controller.spektrafilmSelected || controller.digitalCameraSelected) {
             Text(
-                "Spektrafilm · $spektrafilmTitle · 构图预览",
+                if (controller.digitalCameraSelected) "数码相机 · $digitalTitle" else "Spektrafilm · $spektrafilmTitle",
                 color = FilmTheme.CreamDim,
                 fontSize = 11.sp,
                 modifier = Modifier.padding(horizontal = 12.dp, vertical = 2.dp),
@@ -1397,7 +1506,10 @@ fun CameraScreen(
                             setOnTouchListener { v, e ->
                                 pinch.onTouchEvent(e)
                                 when (e.actionMasked) {
-                                    MotionEvent.ACTION_DOWN -> downAt = SystemClock.uptimeMillis()
+                                    MotionEvent.ACTION_DOWN -> {
+                                        downAt = SystemClock.uptimeMillis()
+                                        compositionCancelGeneration++
+                                    }
                                     MotionEvent.ACTION_POINTER_DOWN -> {
                                         pinching = true
                                         zoomGestureActive = true
@@ -1409,6 +1521,8 @@ fun CameraScreen(
                                         if (e.actionMasked == MotionEvent.ACTION_UP && !wasPinching) {
                                             val nx = (e.x / width).coerceIn(0f, 1f)
                                             val ny = (e.y / height).coerceIn(0f, 1f)
+                                            compositionSubject = nx to ny
+                                            compositionSubjectView = "${controller.compositionViewGeneration()}/$currentGuideAspect"
                                             // 长按（>450ms）= 对焦 + 曝光一起锁（黄框常驻）；
                                             // 短按 = 对焦并自动解锁（相机标准交互）
                                             if (SystemClock.uptimeMillis() - downAt > 450L) {
@@ -1466,6 +1580,10 @@ fun CameraScreen(
                     },
                     modifier = Modifier.fillMaxSize(),
                 )
+
+                if (composition != null && compositionActive) {
+                    AiCompositionOverlay(composition.first, Modifier.matchParentSize())
+                }
 
                 // 三分构图线：画在**取景框内**（与预览严格同框；此前挂在整屏上会溢出）
                 if (gridOn) {
@@ -1838,7 +1956,10 @@ fun CameraScreen(
                     Column(
                         Modifier
                             .padding(horizontal = 4.dp)
-                            .pressScale(onTap = { lutOpen = !lutOpen }),
+                            .pressScale(onTap = {
+                                if (!lutOpen && (controller.spektrafilmSelected || controller.digitalCameraSelected)) lutTab = 1
+                                lutOpen = !lutOpen
+                            }),
                         horizontalAlignment = Alignment.CenterHorizontally,
                     ) {
                         Text(
@@ -1855,6 +1976,11 @@ fun CameraScreen(
                                 .background(FilmTheme.Accent, CircleShape),
                         )
                     }
+                }
+
+                if (composition != null && compositionActive) {
+                    AiCompositionControls(composition.first, composition.second,
+                        Modifier.align(Alignment.BottomCenter).padding(bottom = 72.dp))
                 }
 
                 // 半圆变焦轮盘：长按进入，横向拖动沿弧滚动；指针固定弧顶，
@@ -2157,6 +2283,8 @@ fun CameraScreen(
                     CameraPresetTab(
                         presets = presets,
                         selected = selectedPreset,
+                        spectralTitle = if (controller.digitalCameraSelected) "数码相机 · $digitalTitle"
+                            else spektrafilmTitle.takeIf { controller.spektrafilmSelected },
                         lutId = lutId,
                         lutStrength = prefs.getFloat("lut_strength", 1f),
                         // ★ PS-3：逐项调整（未保存的改动 / 拖动实时下发 / 松手提交 / 移除一项）
@@ -2173,6 +2301,7 @@ fun CameraScreen(
                         onRename = { p, n, g -> renameCameraPreset(p, n, g) },
                         onCopy = { p -> copyCameraPreset(p) },
                         onDelete = { p -> deleteCameraPreset(p) },
+                        onReorder = { ids -> PresetOrder.save(prefs, ids) },
                         // ★ PS-6b：打开完整参数编辑页（全屏覆盖层，见下方挂载点）
                         onOpenFullEdit = { fullEditOpen = true },
                     )
@@ -2277,6 +2406,15 @@ fun CameraScreen(
                     // 成片同步居中裁切（setCaptureAspect，与取景窗口一致）
                 },
                 gridOn = gridOn,
+                aiCompositionOn = aiCompositionOn,
+                onAiComposition = {
+                    aiCompositionOn = !aiCompositionOn
+                    prefs.edit().putBoolean("ai_composition", aiCompositionOn).apply()
+                    EngineBridge.nativeAppendLog(
+                        EngineBridge.LEVEL_INFO, "app", "quick.ai_composition",
+                        kv("on" to aiCompositionOn),
+                    )
+                },
                 onGrid = {
                     gridOn = !gridOn
                     prefs.edit().putBoolean("grid", gridOn).apply()
@@ -2328,7 +2466,10 @@ fun CameraScreen(
                 preset = selectedPreset,
                 overrides = paramOverrides,
                 lutId = lutId,
-                lutStrength = prefs.getFloat("lut_strength", 1f),
+                lutStrength = savedLutStrength,
+                lutLoading = lutPending != null,
+                capture = currentCapture,
+                spectralDefaults = spectralDefaults,
                 lutCats = lutCats,
                 lutCatOf = lutCatOf,
                 lutPreviews = lutPreviews,
@@ -2765,7 +2906,7 @@ private fun ticksIso(maxIso: Int): List<Pair<Float, String>> {
  * 面板外点击关闭由整机层的拦截层负责；这里只管内容与交互。
  * 选中项**不自动收起**面板 —— 便于连续切换、当场比较风格。
  *
- * P-2a：「预设」tab 的数据源 = [BuiltinPresets.all]（用户预设在前 + 内置三条在后；与查看页
+ * P-2a：「预设」tab 的数据源 = [BuiltinPresets.forCamera]（用户预设在前 + 内置三条在后；与查看页
  * 「胶片」/ 编辑器「预设」**同一套**，P-2c 起三处都走这一个入口）。选中态按 **id** 判定
  * （不是索引 —— 列表会被用户在编辑器里增删，索引不稳定）。
  *
@@ -3475,6 +3616,8 @@ private fun QuickDropdown(
     onFocalStrip: (String) -> Unit,
     onAspect: (String) -> Unit,
     gridOn: Boolean,
+    aiCompositionOn: Boolean,
+    onAiComposition: () -> Unit,
     onGrid: () -> Unit,
     levelOn: Boolean,
     onLevel: () -> Unit,
@@ -3502,7 +3645,11 @@ private fun QuickDropdown(
             Spacer(Modifier.height(12.dp))
             QuickSectionLabel("构图辅助")
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                QuickTile("AI 构图", on = aiCompositionOn, onTap = onAiComposition)
                 QuickTile("三分线", on = gridOn, onTap = onGrid)
+            }
+            Spacer(Modifier.height(6.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 QuickTile("水平仪", on = levelOn, onTap = onLevel)
                 QuickTile("斑马纹", on = zebraOn, onTap = onZebra)
             }

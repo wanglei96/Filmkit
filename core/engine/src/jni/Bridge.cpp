@@ -9,6 +9,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
@@ -25,6 +26,7 @@
 #include <signal.h>
 #include <unistd.h>
 #include "../render/FrameRenderer.h"
+#include "../film/EngineRegistry.h"
 #include "../film/spektrafilm/Profile.h"
 #include "../film/spektrafilm/OutputGamut.h"
 #if defined(FILMKIT_VULKAN_HANATOS)
@@ -370,10 +372,102 @@ FilmParams paramsFromJava(JNIEnv* env, jdoubleArray film) {
   return p;
 }
 
+struct PreviewRecipeCache {
+  jobject profile = nullptr;
+  jobject response = nullptr;
+  jobject options = nullptr;
+  std::shared_ptr<const filmkit::spektrafilm::NegativeRenderParams> params;
+
+  void clear(JNIEnv* env) {
+    env->DeleteGlobalRef(profile);
+    env->DeleteGlobalRef(response);
+    env->DeleteGlobalRef(options);
+    profile = response = options = nullptr;
+    params.reset();
+  }
+
+  bool matches(JNIEnv* env, jobject p, jobject r, jobject o) const {
+    return params && env->IsSameObject(profile, p) &&
+        env->IsSameObject(response, r) && env->IsSameObject(options, o);
+  }
+};
+
+thread_local PreviewRecipeCache t_preview_recipe;
+
+struct DigitalRecipeCache {
+  std::vector<std::byte> bytes;
+  std::vector<double> options;
+  std::shared_ptr<const filmkit::digital::RenderParams> params;
+};
+thread_local DigitalRecipeCache t_digital_recipe;
+
+bool prepareDigitalCapture(JNIEnv* env, FrameRenderer* renderer, jbyteArray profile,
+                           jbyteArray response, jdoubleArray options, bool preview) {
+  renderer->setDigitalProfile({});
+  try {
+    const jsize count = profile ? env->GetArrayLength(profile) : 0;
+    if (count < 40 || count > 32 * 1024 * 1024 || !response ||
+        env->GetArrayLength(response) != 0 || !options ||
+        (env->GetArrayLength(options) != 3 && env->GetArrayLength(options) != 12 &&
+         env->GetArrayLength(options) != 15))
+      throw std::runtime_error("digital requires FKD1/FKM1/FKA1, empty response and valid options");
+    std::vector<std::byte> bytes(count);
+    std::vector<double> values(env->GetArrayLength(options));
+    env->GetByteArrayRegion(profile, 0, count, reinterpret_cast<jbyte*>(bytes.data()));
+    env->GetDoubleArrayRegion(options, 0, values.size(), values.data());
+    filmkit::digital::Options parsed;
+    if (env->ExceptionCheck() || !filmkit::digital::parseOptions(values, parsed))
+      throw std::runtime_error("invalid digital options");
+    // Compare content, including mutations to an existing Java array. The cached
+    // native profile and options are immutable snapshots, owned by this thread.
+    if (preview && t_digital_recipe.params && t_digital_recipe.bytes == bytes &&
+        t_digital_recipe.options == values) {
+      renderer->setDigitalProfile(t_digital_recipe.params);
+      return true;
+    }
+    std::string error;
+    const auto loaded = preview && t_digital_recipe.bytes == bytes && t_digital_recipe.params
+        ? t_digital_recipe.params->profile : filmkit::digital::loadProfile(bytes, &error);
+    if (!loaded) throw std::runtime_error(error);
+    if (loaded->firmware && !parsed.hasCameraTransform)
+      throw std::runtime_error("M9 firmware requires same-frame camera transform");
+    if (parsed.m9Flags && !loaded->firmware)
+      throw std::runtime_error("M9 native recipe requires a firmware profile");
+    if ((parsed.m9Flags & filmkit::digital::M9Sharpening) && loaded->m9SharpTables.empty())
+      throw std::runtime_error("M9 native sharpening tables missing");
+    auto configured = std::make_shared<filmkit::digital::RenderParams>();
+    configured->profile = loaded;
+    configured->options = parsed;
+    if (preview) t_digital_recipe = {std::move(bytes), values, configured};
+    renderer->setDigitalProfile(std::move(configured));
+    return true;
+  } catch (const std::exception& e) {
+    t_digital_recipe = {};
+    Logger::instance().log(LogLevel::kError, "engine", "digital.capture_config_failed",
+        "{\"error\":\"" + jsonEscape(e.what()) + "\"}");
+    return false;
+  }
+}
+
+
 bool prepareSpectralCapture(JNIEnv* env, FrameRenderer* renderer, const FilmParams& film,
-                            jbyteArray profile, jbyteArray response, jdoubleArray options) {
+                            jbyteArray profile, jbyteArray response, jdoubleArray options,
+                            bool preview = false) {
+  const auto slot = std::lround(film.engine_slot);
+  if (slot == filmkit::kDigitalSlot) {
+    renderer->setSpektrafilmProfile({});
+    return prepareDigitalCapture(env, renderer, profile, response, options, preview);
+  }
+  renderer->setDigitalProfile({});
+  if (slot != filmkit::kSpektrafilmSlot) {
+    renderer->setSpektrafilmProfile({});
+    return true;
+  }
+  if (preview && t_preview_recipe.matches(env, profile, response, options)) {
+    renderer->setSpektrafilmProfile(t_preview_recipe.params);
+    return true;
+  }
   renderer->setSpektrafilmProfile({});
-  if (static_cast<int>(film.engine_slot) != 2) return true;
   try {
     const auto read = [&](jbyteArray data) {
       const jsize n = data ? env->GetArrayLength(data) : 0;
@@ -397,6 +491,18 @@ bool prepareSpectralCapture(JNIEnv* env, FrameRenderer* renderer, const FilmPara
 #if defined(FILMKIT_VULKAN_HANATOS)
     configured->vulkanReadback = values[12] == 1.0;
 #endif
+    if (preview) {
+      t_preview_recipe.clear(env);
+      t_preview_recipe.profile = env->NewGlobalRef(profile);
+      if (t_preview_recipe.profile) t_preview_recipe.response = env->NewGlobalRef(response);
+      if (t_preview_recipe.response) t_preview_recipe.options = env->NewGlobalRef(options);
+      if (t_preview_recipe.options) {
+        t_preview_recipe.params = configured;
+      } else {
+        t_preview_recipe.clear(env);
+        if (env->ExceptionCheck()) env->ExceptionClear();
+      }
+    }
     renderer->setSpektrafilmProfile(std::move(configured));
     return true;
   } catch (const std::exception& e) {
@@ -518,7 +624,9 @@ Java_com_filmkit_app_EngineBridge_nativeEngineStart(JNIEnv* env, jobject,
 }
 
 extern "C" JNIEXPORT void JNICALL
-Java_com_filmkit_app_EngineBridge_nativeEngineStop(JNIEnv*, jobject) {
+Java_com_filmkit_app_EngineBridge_nativeEngineStop(JNIEnv* env, jobject) {
+  t_preview_recipe.clear(env);
+  t_digital_recipe = {};
   // 渲染器重建放回 start：release 需 current context，stop 时临时挂 pbuffer
   if (g_renderer) {
     if (g_pb_surface == EGL_NO_SURFACE) {
@@ -1005,6 +1113,43 @@ Java_com_filmkit_app_EngineBridge_nativeEngineSubmitRaw(
           ",\"bytes\":" + std::to_string(rgba.size()) + "}");
   if (!ok) return nullptr;
   return rgbaToJavaArray(env, rgba);
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_filmkit_app_EngineBridge_nativePresentRawPreview(
+    JNIEnv* env, jobject, jobject raw, jint w, jint h, jint stride,
+    jint cfa, jfloatArray black, jint white, jfloatArray neutral, jfloatArray ccm,
+    jfloatArray lsc, jint lsc_cols, jint lsc_rows, jint rotation, jfloat zoom, jboolean mirror,
+    jdoubleArray film, jbyteArray profile, jbyteArray response, jdoubleArray options) {
+  if (!g_renderer || !g_window || !raw || w < 2 || h < 2 || stride < w ||
+      !black || env->GetArrayLength(black) != 4 ||
+      !neutral || env->GetArrayLength(neutral) != 3 ||
+      (ccm && env->GetArrayLength(ccm) != 9)) return JNI_FALSE;
+  const int64_t bytes = 2 * (static_cast<int64_t>(h - 1) * stride + w);
+  const void* pixels = env->GetDirectBufferAddress(raw);
+  if (!pixels || env->GetDirectBufferCapacity(raw) < bytes) return JNI_FALSE;
+  float black4[4], neutral3[3], ccm9[9];
+  env->GetFloatArrayRegion(black, 0, 4, black4);
+  env->GetFloatArrayRegion(neutral, 0, 3, neutral3);
+  if (ccm) env->GetFloatArrayRegion(ccm, 0, 9, ccm9);
+  std::vector<float> shading;
+  if (lsc && lsc_cols > 1 && lsc_rows > 1 && lsc_cols <= 64 && lsc_rows <= 64) {
+    const int n = 3 * lsc_cols * lsc_rows;
+    if (env->GetArrayLength(lsc) == n) {
+      shading.resize(n);
+      env->GetFloatArrayRegion(lsc, 0, n, shading.data());
+    }
+  }
+  const auto p = paramsFromJava(env, film);
+  if (env->ExceptionCheck() ||
+      (std::lround(p.engine_slot) != filmkit::kSpektrafilmSlot && std::lround(p.engine_slot) != filmkit::kDigitalSlot) ||
+      !prepareSpectralCapture(env, g_renderer, p, profile, response, options, true)) return JNI_FALSE;
+  const bool drawn = g_renderer->drawSpectralViewfinder(
+      pixels, w, h, stride, cfa, black4, white, neutral3, ccm ? ccm9 : nullptr,
+      shading.empty() ? nullptr : shading.data(), lsc_cols, lsc_rows, p,
+      ANativeWindow_getWidth(g_window), ANativeWindow_getHeight(g_window),
+      rotation, zoom, mirror == JNI_TRUE);
+  return drawn && engineEgl().swapBuffers(g_win_surface) ? JNI_TRUE : JNI_FALSE;
 }
 
 // 多帧融合（MFNR 阶段一，v0.9.0）：count 帧 u16 Bayer → Bayer 域对齐 + 加权

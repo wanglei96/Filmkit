@@ -28,7 +28,9 @@
 #include "../log/Logger.h"
 #include "../film/EngineRegistry.h"
 #include "../film/SigmoidParams.h"
+#include "../film/digital/Viewfinder.h"
 #include "../film/spektrafilm/ParallelPixels.h"
+#include "../film/spektrafilm/SpatialFilter.h"
 #include "../film/spektrafilm/Profile.h"
 #if defined(FILMKIT_VULKAN_HANATOS)
 #include "../film/spektrafilm/HanatosVulkan.h"
@@ -42,8 +44,10 @@
 #include "HighlightNoiseShader.h"
 #include "HighlightNoiseFilterShader.h"
 #include "AmazeDemosaic.h"
+#include "../film/digital/M9Shaders.h"
 #include "AeMetering.h"
 #include "GrainLut.h"
+#include "ParticleGrainShader.h"
 #include "HistogramWeights.h"
 #include "OutputBitDepth.h"
 
@@ -561,6 +565,175 @@ void main() {
 // bilinear demosaic → CCM → 场景线性。RAW 是传感器线性读数（无 gamma），
 // 与 YUV pass1 的 pow(2.2) 展开不同；demosaic 相位判定与采样坐标一致自洽
 // （垂直翻转映射后的纹理坐标奇偶仍与上传数据对齐）。
+// Preview reconstructs one RGB sample from the Bayer quads covered by a
+// display pixel. Overlap weights keep the CFA phases balanced while panning.
+const char* kFsSpectralViewfinder = R"(#version 300 es
+precision highp float;
+precision highp int;
+in vec2 vUV0;
+layout(location = 0) out vec4 oColor;
+uniform highp usampler2D uRaw;
+uniform highp sampler2D uLsc;
+uniform highp sampler3D uRecipe;
+uniform int uCfa;
+uniform vec4 uBlack;
+uniform vec4 uInvRange;
+uniform vec3 uGain;
+uniform mat3 uCcm;
+uniform float uExposure;
+uniform float uZebra;
+uniform vec3 uShaper;
+void main() {
+    vec2 uv = vec2(vUV0.x, 1.0 - vUV0.y);
+    ivec2 quads = textureSize(uRaw, 0) / 2;
+    vec2 center = uv * vec2(quads);
+    vec2 extent = max(fwidth(center), vec2(1.0)) * 0.5;
+    vec2 low = max(center - extent, vec2(0.0));
+    vec2 high = min(center + extent, vec2(quads));
+    ivec2 begin = ivec2(floor(low)), end = ivec2(ceil(high));
+    vec4 phase = vec4(0.0);
+    for (int y = begin.y; y < end.y; ++y) {
+        float wy = min(high.y, float(y + 1)) - max(low.y, float(y));
+        for (int x = begin.x; x < end.x; ++x) {
+            float wx = min(high.x, float(x + 1)) - max(low.x, float(x));
+            ivec2 p = ivec2(x, y) * 2;
+            vec4 raw = vec4(
+                float(texelFetch(uRaw, p, 0).r),
+                float(texelFetch(uRaw, p + ivec2(1, 0), 0).r),
+                float(texelFetch(uRaw, p + ivec2(0, 1), 0).r),
+                float(texelFetch(uRaw, p + ivec2(1, 1), 0).r));
+            phase += max(raw - uBlack, vec4(0.0)) * (wx * wy);
+        }
+    }
+    int red = uCfa;
+    vec3 camera = vec3(phase[red] * uInvRange[red],
+                       0.5 * (phase[red ^ 1] * uInvRange[red ^ 1] +
+                              phase[red ^ 2] * uInvRange[red ^ 2]),
+                       phase[red ^ 3] * uInvRange[red ^ 3]);
+    vec2 size = vec2(textureSize(uLsc, 0));
+    vec2 grid = uv * size - 0.5;
+    ivec2 base = ivec2(floor(grid)), last = ivec2(size) - 1;
+    vec2 t = fract(grid);
+    vec3 upper = mix(texelFetch(uLsc, clamp(base, ivec2(0), last), 0).rgb,
+                     texelFetch(uLsc, clamp(base + ivec2(1, 0), ivec2(0), last), 0).rgb, t.x);
+    vec3 lower = mix(texelFetch(uLsc, clamp(base + ivec2(0, 1), ivec2(0), last), 0).rgb,
+                     texelFetch(uLsc, clamp(base + ivec2(1, 1), ivec2(0), last), 0).rgb, t.x);
+    vec3 scene = uCcm * (camera * uGain * mix(upper, lower, t.y) /
+                        ((high.x - low.x) * (high.y - low.y)));
+    vec3 linear = clamp(scene, vec3(0.0), vec3(64.0)) * uExposure;
+    vec3 shaped = clamp(log2(1.0 + linear * uShaper.x) * uShaper.y, 0.0, 1.0);
+    vec3 color = texture(uRecipe, mix(vec3(uShaper.z), vec3(1.0 - uShaper.z), shaped)).rgb;
+    if (uZebra > 0.0 && dot(color, vec3(0.2126, 0.7152, 0.0722)) >= uZebra) {
+        float stripe = step(0.5, fract((gl_FragCoord.x - gl_FragCoord.y) / 6.0));
+        color = mix(color, vec3(stripe), 0.9);
+    }
+    oColor = vec4(color, 1.0);
+})";
+
+// Keep the RAW sampling, WB, LSC and CCM identical to the existing RAW
+// viewfinder. Only the independent output transform changes for slot3.
+const std::string& digitalViewfinderShader() {
+  static const auto shader = std::string(R"(#version 300 es
+precision highp float;
+precision highp int;
+in vec2 vUV0;
+layout(location = 0) out vec4 oColor;
+uniform highp usampler2D uRaw;
+uniform highp sampler2D uLsc;
+uniform highp sampler3D uRecipe;
+uniform int uCfa;
+uniform vec4 uBlack;
+uniform vec4 uInvRange;
+uniform vec3 uGain;
+uniform mat3 uCcm;
+uniform float uExposure;
+uniform float uZebra;
+uniform vec3 uShaper;
+
+)") +
+      digital::kLookupGlsl + digital::m9::kWhiteBalanceGlsl + R"(uniform bool uM9Balanced;
+uniform highp sampler2D uM9Scene;
+vec3 m9Area(vec2 uv) {
+    vec2 size = vec2(textureSize(uM9Scene, 0));
+    vec2 center = uv * size;
+    vec2 extent = max(fwidth(center), vec2(1.0)) * 0.5;
+    vec2 low = max(center - extent, vec2(0.0));
+    vec2 high = min(center + extent, size);
+    ivec2 begin = ivec2(floor(low)), end = ivec2(ceil(high));
+    vec3 value = vec3(0.0);
+    for (int y = begin.y; y < end.y; ++y) {
+        float wy = min(high.y, float(y + 1)) - max(low.y, float(y));
+        for (int x = begin.x; x < end.x; ++x) {
+            float wx = min(high.x, float(x + 1)) - max(low.x, float(x));
+            value += texelFetch(uM9Scene, ivec2(x, y), 0).rgb * (wx * wy);
+        }
+    }
+    return value / ((high.x - low.x) * (high.y - low.y));
+}
+void main() {
+    vec2 uv = vec2(vUV0.x, 1.0 - vUV0.y);
+    vec3 scene;
+    if (uM9Spatial) {
+        scene = uCcm * m9Area(uv);
+    } else {
+        ivec2 quads = textureSize(uRaw, 0) / 2;
+        vec2 center = uv * vec2(quads);
+        vec2 extent = max(fwidth(center), vec2(1.0)) * 0.5;
+        vec2 low = max(center - extent, vec2(0.0));
+        vec2 high = min(center + extent, vec2(quads));
+        ivec2 begin = ivec2(floor(low)), end = ivec2(ceil(high));
+        vec4 phase = vec4(0.0);
+        for (int y = begin.y; y < end.y; ++y) {
+            float wy = min(high.y, float(y + 1)) - max(low.y, float(y));
+            for (int x = begin.x; x < end.x; ++x) {
+                float wx = min(high.x, float(x + 1)) - max(low.x, float(x));
+                ivec2 p = ivec2(x, y) * 2;
+                vec4 raw = vec4(
+                    float(texelFetch(uRaw, p, 0).r),
+                    float(texelFetch(uRaw, p + ivec2(1, 0), 0).r),
+                    float(texelFetch(uRaw, p + ivec2(0, 1), 0).r),
+                    float(texelFetch(uRaw, p + ivec2(1, 1), 0).r));
+
+                if (uM9Balanced) {
+                    for (int ph = 0; ph < 4; ++ph) {
+                        int c = ph == uCfa ? 0 : (ph == (uCfa ^ 3) ? 2 : 1);
+                        float signal = (raw[ph] - uBlack[ph]) * uInvRange[ph];
+                        phase[ph] += m9Wb(signal, max(signal, 0.0) * uGain[c], c) * (wx * wy);
+                    }
+                } else {
+                    phase += max(raw - uBlack, vec4(0.0)) * (wx * wy);
+                }
+            }
+        }
+        int red = uCfa;
+        vec3 camera = vec3(phase[red] * uInvRange[red],
+                           0.5 * (phase[red ^ 1] * uInvRange[red ^ 1] +
+                                  phase[red ^ 2] * uInvRange[red ^ 2]),
+                           phase[red ^ 3] * uInvRange[red ^ 3]);
+
+        if (uM9Balanced) camera = vec3(phase[red], 0.5 * (phase[red ^ 1] + phase[red ^ 2]), phase[red ^ 3]);
+        vec2 size = vec2(textureSize(uLsc, 0));
+        vec2 grid = uv * size - 0.5;
+        ivec2 base = ivec2(floor(grid)), last = ivec2(size) - 1;
+        vec2 t = fract(grid);
+        vec3 upper = mix(texelFetch(uLsc, clamp(base, ivec2(0), last), 0).rgb,
+                         texelFetch(uLsc, clamp(base + ivec2(1, 0), ivec2(0), last), 0).rgb, t.x);
+        vec3 lower = mix(texelFetch(uLsc, clamp(base + ivec2(0, 1), ivec2(0), last), 0).rgb,
+                         texelFetch(uLsc, clamp(base + ivec2(1, 1), ivec2(0), last), 0).rgb, t.x);
+        scene = uCcm * (camera * (uM9Balanced ? vec3(1.0) : uGain) * mix(upper, lower, t.y) /
+                            ((high.x - low.x) * (high.y - low.y)));
+    }
+    vec3 color = digitalLookup(uFirmware ? scene : clamp(scene, vec3(0.0), vec3(64.0)));
+    if (uZebra > 0.0 && dot(color, vec3(0.2126, 0.7152, 0.0722)) >= uZebra) {
+        float stripe = step(0.5, fract((gl_FragCoord.x - gl_FragCoord.y) / 6.0));
+        color = mix(color, vec3(stripe), 0.9);
+    }
+    oColor = vec4(color, 1.0);
+}
+)";
+  return shader;
+}
+
 const char* kFsRaw = R"(#version 300 es
 precision highp float;
 in vec2 vUV0;
@@ -1640,7 +1813,7 @@ void main() {
 // 恰为 9 个同色位（含中心），无需相位条件；值域 σ 随信号 √ 增长
 // （shot noise 主导）。输出线性 mosaic（rgb = 该相位通道值），同时让
 // P1–P3 免去整型解码/黑阶/WB 重复计算。
-const char* kFsRawDenoise = R"(#version 300 es
+const std::string kFsRawDenoise = std::string(R"(#version 300 es
 precision highp float;
 layout(location = 0) out vec4 oColor;
 uniform highp usampler2D uRaw;
@@ -1658,18 +1831,23 @@ uniform float uMix;   // v0.10.108：强度<1 的输出混合（σ 恒为真实�
 int chanAt(ivec2 p) {
     int k = ((p.y & 1) << 1) | (p.x & 1);
     return (uCfaLut >> (k << 1)) & 3;
-}
+})") + digital::m9::kWhiteBalanceGlsl + R"(
 float gainAt(int c) { return c == 0 ? uGain.x : (c == 1 ? uGain.y : uGain.z); }
-float raw0(ivec2 p) {
+float raw0(ivec2 p, out float value) {
     p = clamp(p, ivec2(0), uSize - 1);
     float v = float(texelFetch(uRaw, p, 0).r);
     float bl = uBlack[(p.y & 1) * 2 + (p.x & 1)];
-    return max((v - bl) / max(uWhite - bl, 1.0), 0.0) * gainAt(chanAt(p));
+    float signal = (v - bl) / max(uWhite - bl, 1.0);
+    int channel = chanAt(p);
+    float balanced = max(signal, 0.0) * gainAt(channel);
+    value = m9Wb(signal, balanced, channel);
+    return balanced;
 }
 void main() {
     ivec2 p = ivec2(gl_FragCoord.xy);
-    float c0 = raw0(p);
-    float v = c0;
+    float v0;
+    float c0 = raw0(p, v0);
+    float v = v0;
     int ch = chanAt(p);
     float av = ch == 0 ? uNoiseA.x : (ch == 1 ? uNoiseA.y : uNoiseA.z);
     float bv = ch == 0 ? uNoiseB.x : (ch == 1 ? uNoiseB.y : uNoiseB.z);
@@ -1682,18 +1860,19 @@ void main() {
         // 且 ns 长期被夹到下限 0.004（σ 只有真实值的 1/5~1/2），权重近透传；
         // 真实 σ 恢复"1σ 内平均、之外衰减"的选择性（标准做法）。
         float sr = sqrt(sr2);
-        float wsum = 1.0, acc = c0;
+        float wsum = 1.0, acc = v0;
         for (int dy = -4; dy <= 4; dy += 2)
             for (int dx = -4; dx <= 4; dx += 2) {
                 if (dx == 0 && dy == 0) continue;
-                float c = raw0(p + ivec2(dx, dy));
+                float corrected;
+                float c = raw0(p + ivec2(dx, dy), corrected);
                 float d = (c - c0) / sr;
                 float w = exp(-0.5 * d * d
                               - 0.5 * float(dx * dx + dy * dy) / 6.48);  // σs=1.8
-                acc += w * c;
+                acc += w * corrected;
                 wsum += w;
             }
-        v = mix(c0, acc / wsum, uMix);   // v0.10.108：强度<1 = 线性混合（各亮度段一致）
+        v = mix(v0, acc / wsum, uMix);   // v0.10.108：强度<1 = 线性混合（各亮度段一致）
     }
     oColor = vec4(ch == 0 ? v : 0.0, ch == 1 ? v : 0.0, ch == 2 ? v : 0.0, 1.0);
 })";
@@ -3854,11 +4033,13 @@ void main() {
 // 相同。CFA 掩码在输出端补上（fused 纹理只存单通道值）。写成完整独立 shader
 // 而非字符串拼接：validate-shaders.sh 只扫完整 R"(...)" 字面量，拼接变体会逃过
 // 构建期校验（v0.5.13 黑屏事故的闸门）。
-const char* kFsRawDenoiseFused = R"(#version 300 es
+const std::string kFsRawDenoiseFused = std::string(R"(#version 300 es
 precision highp float;
 layout(location = 0) out vec4 oColor;
 uniform highp sampler2D uTex;
 uniform ivec2 uSize;
+uniform vec3 uGain;
+uniform int uM9SourceChannels;
 uniform int uCfaLut;
 // C 专项：σ²(x) = A·x + B（同 kFsRawDenoise；融合输入的系数已 ÷neff）
 uniform vec3 uNoiseA;
@@ -3887,16 +4068,19 @@ uniform int uSatMaskOn;
 int chanAt(ivec2 p) {
     int k = ((p.y & 1) << 1) | (p.x & 1);
     return (uCfaLut >> (k << 1)) & 3;
-}
+})") + digital::m9::kWhiteBalanceGlsl + R"(
 float fused0(ivec2 p) {
     p = clamp(p, ivec2(0), uSize - 1);
-    return texelFetch(uTex, p, 0).r;
+    return texelFetch(uTex, p, 0)[uM9SourceChannels != 0 ? chanAt(p) : 0];
 }
 // 权重域的取值（uWClamp > 0.5 时钳到 [0,1]），只用于 σ 与 d，不用于信号累加。
 float wAt(float x) { return uWClamp > 0.5 ? clamp(x, 0.0, 1.0) : x; }
 void main() {
     ivec2 p = ivec2(gl_FragCoord.xy);
     float c0 = fused0(p);
+    int ch = chanAt(p);
+    float invGain = 1.0 / max(uGain[ch], 1e-6);
+    float v0 = m9Wb(c0 * invGain, c0, ch);
     // ── 0.12.157：**HL 重建值不参与 P0 平滑** ─────────────────────────────
     // HL（RAW 域饱和重建）输出是 scene-referred 的**合成值**（> 1，本机实测
     // 落点 1.0~1.24），它没有 RAW 噪声、色度也是按参考比重构的 —— 把它当测量
@@ -3908,20 +4092,19 @@ void main() {
     if ((uMergedNoiseOn == 0 && c0 > 1.0) ||
         (uSatMaskOn > 0 && texelFetch(uSatMask, p, 0).r > 0.5)) {
         int chh = chanAt(p);
-        oColor = vec4(chh == 0 ? c0 : 0.0, chh == 1 ? c0 : 0.0,
-                      chh == 2 ? c0 : 0.0, 1.0);
+        oColor = vec4(chh == 0 ? v0 : 0.0, chh == 1 ? v0 : 0.0,
+                      chh == 2 ? v0 : 0.0, 1.0);
         return;
     }
     float w0 = wAt(c0);
-    float v = c0;
-    int ch = chanAt(p);
+    float v = v0;
     float av = ch == 0 ? uNoiseA.x : (ch == 1 ? uNoiseA.y : uNoiseA.z);
     float bv = ch == 0 ? uNoiseB.x : (ch == 1 ? uNoiseB.y : uNoiseB.z);
     float variance0 = uMergedNoiseOn != 0 ? texelFetch(uMergedNoise, p, 0).r : 0.0;
     float sr2 = uMergedNoiseOn != 0 ? variance0 * uNoiseStrength : av * w0 + bv;
     if (sr2 > 1e-12) {
         float sr = sqrt(sr2);
-        float wsum = 1.0, acc = c0;
+        float wsum = 1.0, acc = v0;
         for (int dy = -4; dy <= 4; dy += 2)
             for (int dx = -4; dx <= 4; dx += 2) {
                 if (dx == 0 && dy == 0) continue;
@@ -3936,10 +4119,10 @@ void main() {
                 float d = (wAt(c) - w0) / sigmaPair;
                 float w = exp(-0.5 * d * d
                               - 0.5 * float(dx * dx + dy * dy) / 6.48);
-                acc += w * c;   // 信号用原值（wAt 只进权重）
+                acc += w * m9Wb(c * invGain, c, ch);   // 信号用原值（wAt 只进权重）
                 wsum += w;
             }
-        v = mix(c0, acc / wsum, uMix);   // v0.10.108：强度<1 = 线性混合（各亮度段一致）
+        v = mix(v0, acc / wsum, uMix);   // v0.10.108：强度<1 = 线性混合（各亮度段一致）
     }
     oColor = vec4(ch == 0 ? v : 0.0, ch == 1 ? v : 0.0, ch == 2 ? v : 0.0, 1.0);
 })";
@@ -3953,7 +4136,7 @@ void main() {
 // 的独立样本，不加大空间模糊。
 // 值域阈值：样本 c 与参考 ref（tex_fused_）之差的方差 = σ_single² + σ_fused²
 //   = σ_fused²·(neff + 1)，故 sr = σ_fused·√(neff+1) = √5·σ_fused（uSrScale）。
-const char* kFsRawDenoiseFusedTs = R"(#version 300 es
+const std::string kFsRawDenoiseFusedTs = std::string(R"(#version 300 es
 precision highp float;
 layout(location = 0) out vec4 oColor;
 uniform highp usampler2D uRaw0;
@@ -3988,7 +4171,7 @@ uniform float uSub;
 int chanAt(ivec2 p) {
     int k = ((p.y & 1) << 1) | (p.x & 1);
     return (uCfaLut >> (k << 1)) & 3;
-}
+})") + digital::m9::kWhiteBalanceGlsl + R"(
 float gainAt(int c) { return c == 0 ? uGain.x : (c == 1 ? uGain.y : uGain.z); }
 float linZ(int z, ivec2 p) {
     p = clamp(p, ivec2(0), uSize - 1);
@@ -4032,14 +4215,16 @@ float linSubZ(int z, ivec2 p, vec2 d) {
 void main() {
     ivec2 p = ivec2(gl_FragCoord.xy);
     float ref = texelFetch(uFused, p, 0).r;
+    int ch = chanAt(p);
+    float invGain = 1.0 / max(uGain[ch], 1e-6);
+    float v0 = m9Wb(ref * invGain, ref, ch);
     // 0.12.187：饱和核内不平滑（见 kFsRawDenoiseFused 的 uSatMask 注释）
     if (uSatMaskOn > 0 && texelFetch(uSatMask, p, 0).r > 0.5) {
         int chh = chanAt(p);
-        oColor = vec4(chh == 0 ? ref : 0.0, chh == 1 ? ref : 0.0,
-                      chh == 2 ? ref : 0.0, 1.0);
+        oColor = vec4(chh == 0 ? v0 : 0.0, chh == 1 ? v0 : 0.0,
+                      chh == 2 ? v0 : 0.0, 1.0);
         return;
     }
-    int ch = chanAt(p);
     float av = ch == 0 ? uNoiseA.x : (ch == 1 ? uNoiseA.y : uNoiseA.z);
     float bv = ch == 0 ? uNoiseB.x : (ch == 1 ? uNoiseB.y : uNoiseB.z);
     // v0.10.167 值域保护：ref 在 HR 前置后是 scene-referred、可 >1（tex_hl_），
@@ -4048,7 +4233,7 @@ void main() {
     // uWClamp=0 时 rw ≡ ref ⇒ 逐位等于改动前。
     float rw = uWClamp > 0.5 ? clamp(ref, 0.0, 1.0) : ref;
     float sr = sqrt(max(av * rw + bv, 1e-12)) * uSrScale;
-    float wsum = 1.0, acc = ref;
+    float wsum = 1.0, acc = v0;
     vec2 ctr = vec2(p) + 0.5;
     for (int z = 0; z < 4; ++z) {
         ivec2 off = ivec2(0);
@@ -4073,11 +4258,11 @@ void main() {
                 // 纳入平均后方差反升、边缘被跨边缘样本抹平。真正的杠杆是**对齐
                 // 精度**，不是权重分布。
                 float w = exp(-0.5 * d * d - 0.5 * float(dx * dx + dy * dy) / 6.48);
-                acc += w * c;
+                acc += w * m9Wb(c * invGain, c, ch);
                 wsum += w;
             }
     }
-    float v = mix(ref, acc / wsum, uMix);   // v0.10.108：强度<1 线性混合
+    float v = mix(v0, acc / wsum, uMix);   // v0.10.108：强度<1 线性混合
     // v0.10.61 诊断：alpha = 权重和 wsum（含中心 1.0）。样本数已足够（每帧 24 个
     // 同相位邻域 × 4 帧 = 96），实测收益却远低于 √96 —— 需知**实际采纳了多少**，
     // 故把 wsum 带出（tex_mos_ 的 alpha 无下游消费者），由 host 读回记入日志。
@@ -6532,15 +6717,6 @@ uniform vec2 uPx;
 // 交付位深上限（dither 除数）：由 CPU 按交付档下发 —— 8bit JPEG 链 = 255.0（默认，
 // 由 passOutput 显式下发）、10bit HEIF 链 = 1023.0。见下方 dither 行的兜底说明。
 uniform float uOutMax;
-// ── E4-3 颗粒（granularity；darktable src/iop/grain.c）────────────────────
-// 域常数在 CPU 侧算好（shader 内不做 W/H 除法与 clamp，与 E4-2 暗角同款）：
-//   uGrainZoom = grainZoom([27])、uGrainNorm = 1/min(W,H)、uGrainSeed = 噪声坐标的
-//   **相对** x 偏移（成片按内容派生；预览/编辑器恒 0 ⇒ 取景时图案稳定不闪）。
-uniform float uGrainAmount;  // [26] 0..100（strength = /100；0 ⇒ 整段跳过，零成本）
-uniform float uGrainSeed;
-uniform float uGrainZoom;
-uniform float uGrainNorm;
-uniform highp sampler2D uGrainLut;  // 128² R16F 相纸响应 LUT（CPU 侧按 [60][61] 重算）
 uniform float uFlipY;  // 拍照读回 GL 底行在前，翻转后 JPEG 方向正确
 // ── U-4 清晰度 + 影调分区 + 褪色（display 域 = 本 shader 的 srgbEncode **之后**）──
 // 为什么是"照抄 kFsStyle"：这四项在两条链路上**同域**（编辑器链路的输入本就是已成片
@@ -6589,6 +6765,7 @@ uniform float uLutSize;      // 3D 边长 N
 uniform vec2 uVigScaleXY;
 uniform float uVigDscale;
 uniform float uVigFscale;
+uniform float uVigFalloff;
 uniform float uVigBrightness;
 // ── SG-1 柔光（soft glow；darktable src/iop/bloom.c 的 Orton 支）──────────────
 // 落点 = **本 shader 的显示域段**、褪色之后 / 暗角之前（规格 §2 的顺序：
@@ -6638,102 +6815,7 @@ float dhash(vec2 p) {
     p3 += dot(p3, p3.yzx + 33.33);
     return fract((p3.x + p3.y) * p3.z);
 }
-// ── E4-3 颗粒（granularity；darktable src/iop/grain.c 逐行移植）────────────
-// ① 噪声源 = **3 八度 3D simplex**（Gustavson 的 permutation[256] + grad3[12] 整数表，
-//    输出归一化 32·(n0+n1+n2+n3)），z 轴传八度序号 ⇒ 三阶在 3D 空间互不相关。
-//    频率 f={0.4910,0.9441,1.7280} / 幅度 a={0.2340,0.7850,1.2150} 取 darktable 常量
-//    （其注释：匹配真实颗粒扫描的功率谱）。旧的单八度 value noise（sin-hash +
-//    smoothstep）频谱低通、格子边界 C1 不连续 ⇒ 观感是"块状糊"而不是"颗粒"。
-// ② **严禁 sin-hash**：大坐标下 highp sin 精度不足会产生规律图案（本项目在 dither 上
-//    踩过同型坑，见 dhash 注释）⇒ 用整数 permutation 表（GLSL ES 3.0 支持数组初始化
-//    器与常量数组索引，同文件 kFsChromaDown 的 B3[5]/B3[i] 即先例）。
-// ③ 尺度按**短边归一化**（ADR-11）：噪声坐标 = 像素/短边 ⇒ 预览（降采样）与导出
-//    （全分辨率）的颗粒相对空间频率一致，与像素数无关。zoom 越大 ⇒ 频率越低 ⇒ 越粗。
-// ④ 密度调制 = 相纸响应 LUT（CPU 侧预计算 128²，x 轴 = 噪声·strength·0.15，
-//    y 轴 = 显示域 luma ≈ darktable 的 Lab L/100）⇒ shader 内**零** exp/log。
-// 采样用 texelFetch 手写双线性而非 texture()：Mali 上 16F 的硬件 LINEAR 不可靠
-//（项目多处实测，见 makeTex / LSC / kFsRcdChroma 注释）⇒ 依赖它会在 128 级台阶上
-// 静默退化成最近邻。
-const int kGrainPerm[256] = int[256](
-    151, 160, 137, 91, 90, 15, 131, 13, 201, 95, 96, 53, 194, 233, 7, 225, 140, 36, 103, 30,
-    69, 142, 8, 99, 37, 240, 21, 10, 23, 190, 6, 148, 247, 120, 234, 75, 0, 26, 197, 62,
-    94, 252, 219, 203, 117, 35, 11, 32, 57, 177, 33, 88, 237, 149, 56, 87, 174, 20, 125, 136,
-    171, 168, 68, 175, 74, 165, 71, 134, 139, 48, 27, 166, 77, 146, 158, 231, 83, 111, 229, 122,
-    60, 211, 133, 230, 220, 105, 92, 41, 55, 46, 245, 40, 244, 102, 143, 54, 65, 25, 63, 161,
-    1, 216, 80, 73, 209, 76, 132, 187, 208, 89, 18, 169, 200, 196, 135, 130, 116, 188, 159, 86,
-    164, 100, 109, 198, 173, 186, 3, 64, 52, 217, 226, 250, 124, 123, 5, 202, 38, 147, 118, 126,
-    255, 82, 85, 212, 207, 206, 59, 227, 47, 16, 58, 17, 182, 189, 28, 42, 223, 183, 170, 213,
-    119, 248, 152, 2, 44, 154, 163, 70, 221, 153, 101, 155, 167, 43, 172, 9, 129, 22, 39, 253,
-    19, 98, 108, 110, 79, 113, 224, 232, 178, 185, 112, 104, 218, 246, 97, 228, 251, 34, 242, 193,
-    238, 210, 144, 12, 191, 179, 162, 241, 81, 51, 145, 235, 249, 14, 239, 107, 49, 192, 214, 31,
-    181, 199, 106, 157, 184, 84, 204, 176, 115, 121, 50, 45, 127, 4, 150, 254, 138, 236, 205, 93,
-    222, 114, 67, 29, 24, 72, 243, 141, 128, 195, 78, 66, 215, 61, 156, 180);
-// darktable 的 perm[512]（= permutation[i & 255] 查表）等价形式 —— 表本身仍是 256 项。
-int grainPerm(int i) { return kGrainPerm[i & 255]; }
-// darktable `grad3[12][3]` 逐项照抄（12 个"面心"梯度）。
-const vec3 kGrainGrad3[12] = vec3[12](
-    vec3(1.0, 1.0, 0.0), vec3(-1.0, 1.0, 0.0), vec3(1.0, -1.0, 0.0), vec3(-1.0, -1.0, 0.0),
-    vec3(1.0, 0.0, 1.0), vec3(-1.0, 0.0, 1.0), vec3(1.0, 0.0, -1.0), vec3(-1.0, 0.0, -1.0),
-    vec3(0.0, 1.0, 1.0), vec3(0.0, -1.0, 1.0), vec3(0.0, 1.0, -1.0), vec3(0.0, -1.0, -1.0));
-// darktable `_simplex_noise`（Perlin 1998 / Gustavson 型）。六路 if-else 顶点次序逐字照抄；
-// floor() 对应其 FASTFLOOR（两者仅在**精确整数**输入上不同，噪声坐标不可能命中）。
-float grainSimplex3(vec3 v) {
-    const float F3 = 1.0 / 3.0;
-    const float G3 = 1.0 / 6.0;
-    float s = (v.x + v.y + v.z) * F3;
-    vec3 ip = floor(v + vec3(s));
-    float t = (ip.x + ip.y + ip.z) * G3;
-    vec3 x0 = v - ip + vec3(t);
-    int i1, j1, k1, i2, j2, k2;
-    if (x0.x >= x0.y) {
-        if (x0.y >= x0.z)      { i1 = 1; j1 = 0; k1 = 0; i2 = 1; j2 = 1; k2 = 0; }
-        else if (x0.x >= x0.z) { i1 = 1; j1 = 0; k1 = 0; i2 = 1; j2 = 0; k2 = 1; }
-        else                   { i1 = 0; j1 = 0; k1 = 1; i2 = 1; j2 = 0; k2 = 1; }
-    } else {
-        if (x0.y < x0.z)       { i1 = 0; j1 = 0; k1 = 1; i2 = 0; j2 = 1; k2 = 1; }
-        else if (x0.x < x0.z)  { i1 = 0; j1 = 1; k1 = 0; i2 = 0; j2 = 1; k2 = 1; }
-        else                   { i1 = 0; j1 = 1; k1 = 0; i2 = 1; j2 = 1; k2 = 0; }
-    }
-    vec3 x1 = x0 - vec3(float(i1), float(j1), float(k1)) + G3;
-    vec3 x2 = x0 - vec3(float(i2), float(j2), float(k2)) + 2.0 * G3;
-    vec3 x3 = x0 - 1.0 + 3.0 * G3;
-    ivec3 ic = ivec3(ip) & 255;
-    int gi0 = grainPerm(ic.x + grainPerm(ic.y + grainPerm(ic.z))) % 12;
-    int gi1 = grainPerm(ic.x + i1 + grainPerm(ic.y + j1 + grainPerm(ic.z + k1))) % 12;
-    int gi2 = grainPerm(ic.x + i2 + grainPerm(ic.y + j2 + grainPerm(ic.z + k2))) % 12;
-    int gi3 = grainPerm(ic.x + 1 + grainPerm(ic.y + 1 + grainPerm(ic.z + 1))) % 12;
-    float n0 = 0.0, n1 = 0.0, n2 = 0.0, n3 = 0.0;
-    float t0 = 0.6 - dot(x0, x0);
-    if (t0 > 0.0) { t0 *= t0; n0 = t0 * t0 * dot(kGrainGrad3[gi0], x0); }
-    float t1 = 0.6 - dot(x1, x1);
-    if (t1 > 0.0) { t1 *= t1; n1 = t1 * t1 * dot(kGrainGrad3[gi1], x1); }
-    float t2 = 0.6 - dot(x2, x2);
-    if (t2 > 0.0) { t2 *= t2; n2 = t2 * t2 * dot(kGrainGrad3[gi2], x2); }
-    float t3 = 0.6 - dot(x3, x3);
-    if (t3 > 0.0) { t3 *= t3; n3 = t3 * t3 * dot(kGrainGrad3[gi3], x3); }
-    return 32.0 * (n0 + n1 + n2 + n3);
-}
-// darktable `_simplex_2d_noise`：f[]/a[] 逐一内联展开（**无数组、无循环** —— GLSL 三禁）。
-// z = zoom，三个八度各占 z 轴的一个整数标签 ⇒ 互不相关。
-float grainNoise(vec2 p, float z) {
-    return grainSimplex3(vec3(p.x * 0.4910 / z, p.y * 0.4910 / z, 0.0)) * 0.2340
-         + grainSimplex3(vec3(p.x * 0.9441 / z, p.y * 0.9441 / z, 1.0)) * 0.7850
-         + grainSimplex3(vec3(p.x * 1.7280 / z, p.y * 1.7280 / z, 2.0)) * 1.2150;
-}
-// darktable `dt_lut_lookup_2d_1c` 逐字移植：x 轴 ±0.5 偏移、两端 clamp 到 SIZE-1、
-// 索引上界 SIZE-2（末格靠 x_diff/y_diff = 1 外推）。
-float grainLutFetch(vec2 s) {
-    vec2 t = clamp(vec2((s.x + 0.5) * 127.0, s.y * 127.0), 0.0, 127.0);
-    ivec2 i0 = min(ivec2(t), ivec2(126));
-    vec2 f = t - vec2(i0);
-    float l00 = texelFetch(uGrainLut, i0, 0).r;
-    float l01 = texelFetch(uGrainLut, i0 + ivec2(1, 0), 0).r;
-    float l10 = texelFetch(uGrainLut, i0 + ivec2(0, 1), 0).r;
-    float l11 = texelFetch(uGrainLut, i0 + ivec2(1, 1), 0).r;
-    float xy0 = mix(l00, l10, f.y);
-    float xy1 = mix(l01, l11, f.y);
-    return mix(xy0, xy1, f.x);
-}
+
 // M4-6 高光滚降（线性域）：clamp 硬截断会把 >1 的高光直接拍成死白，而且**保留
 // 色相**，使过曝的灯/窗偏红偏粉（v0.5.37 用户反馈过）。
 // v0.6.19 两处修正（真机报"高光没细节"）：
@@ -7058,18 +7140,22 @@ void main() {
         float gb = glowFetch(uv) * uGlowStrength;
         c = 1.0 - (1.0 - c) * (1.0 - gb);
     }
-    // ── E4-2 暗角（vignette，darktable vignette.c 正圆模型）────────────────
-    // 域 = sRGB 显示域、乘法（ADR-7/ADR-9）：落在 LUT 之前 —— 与 darktable 的
-    // 声明域（non-linear, RGB, display-referred）一致，且放 LUT 前可避免不同
-    // LUT 把同一暗角渐变的形状改掉。
-    // uv 用 vUV0（未 flip 的采样坐标）：暗角径向对称 ⇒ 与 flip 后**逐位等价**，
-    // 同时让拍照/编辑器两条链路的这段代码**逐字相同**（E4-2 验收项）。
+    // ── E4-2 暗角（vignette，线性光域曝光渐变）────────────────
+    // vUV0 makes the mask relative to the output crop and invariant under a flip.
     if (uVigBrightness < 0.0) {
-        vec2 pv = uVigScaleXY * abs(2.0 * vUV0 - 1.0);
-        float cplen = length(pv);                  // shape=1：exp1=2, exp2=1/2
-        float vw = clamp((cplen - uVigDscale) / uVigFscale, 0.0, 1.0);
-        vw = 0.5 - 0.5 * cos(3.14159265 * vw);     // 余弦平滑（darktable 同式）
-        c *= (1.0 + vw * uVigBrightness);
+        vec2 offset = uVigScaleXY * (2.0 * vUV0 - 1.0);
+        float t = clamp((length(offset) - uVigDscale) / uVigFscale, 0.0, 1.0);
+        // Both profiles start with zero slope and reach full loss at the corner.
+        // Feather broadens the transition by mixing in the cubic profile.
+        float coverage = mix(t * t, smoothstep(0.0, 1.0, t), uVigFalloff);
+        float transmission = exp2(uVigBrightness * coverage);
+        // Apply the same exposure change to all three linear RGB channels.
+        // Explicit pair is gated off at strength=0, preserving the disabled path.
+        vec3 vl = mix(pow(max((c + 0.055) / 1.055, 0.0), vec3(2.4)),
+                      c / 12.92, lessThanEqual(c, vec3(0.04045)));
+        vl *= transmission;
+        c = mix(1.055 * pow(max(vl, 0.0), vec3(1.0 / 2.4)) - 0.055,
+                12.92 * vl, lessThanEqual(vl, vec3(0.0031308)));
     }
     // ── U-1 [23][24] 分离色调 + [25] 单色（显示域；与 kFsStyle **逐字同式**）────────
     // 期 B 从 kFsFilm 挪来：那边是线性工作空间域，同一物理亮度下 luma 更小（线性 0.18
@@ -7086,18 +7172,8 @@ void main() {
     }
     // M4：display 域 3D LUT（在 OETF 之后 —— 显示域 LUT 放到线性域会错色）
     if (uLutOn > 0.5) c = mix(c, lutApply(c), uLutStrength);
-    // ── E4-3 颗粒（granularity，darktable grain.c）────────────────────────
-    // 坐标 = 像素/短边（uGrainNorm = 1/min(W,H)）⇒ 与像素数无关（ADR-11）；seed 是
-    // **相对** x 偏移（成片按内容派生、预览/编辑器恒 0 ⇒ 取景稳定不闪）。密度调制 =
-    // 相纸响应 LUT：x 轴 = 噪声·strength·0.15（GRAIN_LIGHTNESS_STRENGTH_SCALE），
-    // y 轴 = 显示域 luma（≈ darktable 的 Lab L/100）。LUT 输出单位是 darktable 的
-    // L 单位（100×）⇒ ×0.01 回到显示域。
-    if (uGrainAmount > 0.0) {
-        float strength = uGrainAmount * 0.01;
-        vec2 gp = gl_FragCoord.xy * uGrainNorm + vec2(uGrainSeed, 0.0);
-        float l = dot(c, vec3(0.299, 0.587, 0.114));
-        c += grainLutFetch(vec2(grainNoise(gp, uGrainZoom) * strength * 0.15, l)) * 0.01;
-    }
+    // Display grain is applied by finishGrain after this float style pass.
+
     // v0.10.67：RPDF ±0.5LSB → **TPDF ±1LSB**（两个独立均匀分布之和 = 三角分布）。
     // 依据：真机成片最平坦块实测 44.7% 相邻像素完全相同、行间 |Δ| 恰好 1.000 ——
     // 规则量化斜坡被人眼 Mach band 放大成条带（用户报的"边缘断层"）。TPDF 把
@@ -7111,8 +7187,10 @@ void main() {
     //   调用方 check-halation/check-softglow/离线脚本**不传**该 uniform，靠兜底保持
     //   与改动前**逐位相同**）。兜底值必须 == 真源 kOutputMaxGlsl，
     //   由 tools/check-bitdepth-single-source.py 锚定（改位深忘了改这里 ⇒ 守卫红）。
-    float ditherMax = uOutMax > 0.0 ? uOutMax : 255.0;
-    c += (dhash(gl_FragCoord.xy) + dhash(gl_FragCoord.xy + vec2(37.0, 17.0)) - 1.0) / ditherMax;
+    if (uOutMax >= 0.0) {
+        float ditherMax = uOutMax > 0.0 ? uOutMax : 255.0;
+        c += (dhash(gl_FragCoord.xy) + dhash(gl_FragCoord.xy + vec2(37.0, 17.0)) - 1.0) / ditherMax;
+    }
     // 过曝斑马纹（仅预览；成片路径由引擎把 uZebra 置 0 —— 提示绝不进成片）：
     // 显示域亮度达阈值的区域叠 45° 黑白斜纹。高光一旦全饱和就不可恢复
     // （DNG 实测：高光 1.089% 三通道同时饱和），拍前能看见就能少拍废片。
@@ -7154,15 +7232,7 @@ precision highp float;
 in vec2 vUV0;
 layout(location = 0) out vec4 oColor;
 uniform highp sampler2D uTex;
-// ── E4-3 颗粒（granularity；darktable src/iop/grain.c）────────────────────
-// 域常数在 CPU 侧算好（shader 内不做 W/H 除法与 clamp，与 E4-2 暗角同款）：
-//   uGrainZoom = grainZoom([27])、uGrainNorm = 1/min(W,H)、uGrainSeed = 噪声坐标的
-//   **相对** x 偏移（成片按内容派生；预览/编辑器恒 0 ⇒ 取景时图案稳定不闪）。
-uniform float uGrainAmount;  // [26] 0..100（strength = /100；0 ⇒ 整段跳过，零成本）
-uniform float uGrainSeed;
-uniform float uGrainZoom;
-uniform float uGrainNorm;
-uniform highp sampler2D uGrainLut;  // 128² R16F 相纸响应 LUT（CPU 侧按 [60][61] 重算）
+uniform float uOutMax; // 0: legacy 8bit; negative: floating reference, no dither
 // ── E2-12 裁剪 + 90° 步进旋转（ADR-16）：**引擎输入侧的 UV 子矩形** ──────────
 // 所有对 uTex 的采样都经 cropUV() 映射；**后续处理（暗角 / 局部调整 / LUT /
 // 颗粒）一律继续用 vUV0**（= 裁剪后的归一化坐标，仍覆盖 [0,1]）⇒ 暗角自动
@@ -7195,6 +7265,7 @@ uniform float uLutSize;
 uniform vec2 uVigScaleXY;
 uniform float uVigDscale;
 uniform float uVigFscale;
+uniform float uVigFalloff;
 uniform float uVigBrightness;
 // ── SG-1 柔光（soft glow；darktable src/iop/bloom.c 的 Orton 支）──────────────
 // 落点 = **本 shader 的显示域段**、褪色之后 / 暗角之前（规格 §2 的顺序：
@@ -7493,102 +7564,7 @@ float dhash(vec2 p) {
     p3 += dot(p3, p3.yzx + 33.33);
     return fract((p3.x + p3.y) * p3.z);
 }
-// ── E4-3 颗粒（granularity；darktable src/iop/grain.c 逐行移植）────────────
-// ① 噪声源 = **3 八度 3D simplex**（Gustavson 的 permutation[256] + grad3[12] 整数表，
-//    输出归一化 32·(n0+n1+n2+n3)），z 轴传八度序号 ⇒ 三阶在 3D 空间互不相关。
-//    频率 f={0.4910,0.9441,1.7280} / 幅度 a={0.2340,0.7850,1.2150} 取 darktable 常量
-//    （其注释：匹配真实颗粒扫描的功率谱）。旧的单八度 value noise（sin-hash +
-//    smoothstep）频谱低通、格子边界 C1 不连续 ⇒ 观感是"块状糊"而不是"颗粒"。
-// ② **严禁 sin-hash**：大坐标下 highp sin 精度不足会产生规律图案（本项目在 dither 上
-//    踩过同型坑，见 dhash 注释）⇒ 用整数 permutation 表（GLSL ES 3.0 支持数组初始化
-//    器与常量数组索引，同文件 kFsChromaDown 的 B3[5]/B3[i] 即先例）。
-// ③ 尺度按**短边归一化**（ADR-11）：噪声坐标 = 像素/短边 ⇒ 预览（降采样）与导出
-//    （全分辨率）的颗粒相对空间频率一致，与像素数无关。zoom 越大 ⇒ 频率越低 ⇒ 越粗。
-// ④ 密度调制 = 相纸响应 LUT（CPU 侧预计算 128²，x 轴 = 噪声·strength·0.15，
-//    y 轴 = 显示域 luma ≈ darktable 的 Lab L/100）⇒ shader 内**零** exp/log。
-// 采样用 texelFetch 手写双线性而非 texture()：Mali 上 16F 的硬件 LINEAR 不可靠
-//（项目多处实测，见 makeTex / LSC / kFsRcdChroma 注释）⇒ 依赖它会在 128 级台阶上
-// 静默退化成最近邻。
-const int kGrainPerm[256] = int[256](
-    151, 160, 137, 91, 90, 15, 131, 13, 201, 95, 96, 53, 194, 233, 7, 225, 140, 36, 103, 30,
-    69, 142, 8, 99, 37, 240, 21, 10, 23, 190, 6, 148, 247, 120, 234, 75, 0, 26, 197, 62,
-    94, 252, 219, 203, 117, 35, 11, 32, 57, 177, 33, 88, 237, 149, 56, 87, 174, 20, 125, 136,
-    171, 168, 68, 175, 74, 165, 71, 134, 139, 48, 27, 166, 77, 146, 158, 231, 83, 111, 229, 122,
-    60, 211, 133, 230, 220, 105, 92, 41, 55, 46, 245, 40, 244, 102, 143, 54, 65, 25, 63, 161,
-    1, 216, 80, 73, 209, 76, 132, 187, 208, 89, 18, 169, 200, 196, 135, 130, 116, 188, 159, 86,
-    164, 100, 109, 198, 173, 186, 3, 64, 52, 217, 226, 250, 124, 123, 5, 202, 38, 147, 118, 126,
-    255, 82, 85, 212, 207, 206, 59, 227, 47, 16, 58, 17, 182, 189, 28, 42, 223, 183, 170, 213,
-    119, 248, 152, 2, 44, 154, 163, 70, 221, 153, 101, 155, 167, 43, 172, 9, 129, 22, 39, 253,
-    19, 98, 108, 110, 79, 113, 224, 232, 178, 185, 112, 104, 218, 246, 97, 228, 251, 34, 242, 193,
-    238, 210, 144, 12, 191, 179, 162, 241, 81, 51, 145, 235, 249, 14, 239, 107, 49, 192, 214, 31,
-    181, 199, 106, 157, 184, 84, 204, 176, 115, 121, 50, 45, 127, 4, 150, 254, 138, 236, 205, 93,
-    222, 114, 67, 29, 24, 72, 243, 141, 128, 195, 78, 66, 215, 61, 156, 180);
-// darktable 的 perm[512]（= permutation[i & 255] 查表）等价形式 —— 表本身仍是 256 项。
-int grainPerm(int i) { return kGrainPerm[i & 255]; }
-// darktable `grad3[12][3]` 逐项照抄（12 个"面心"梯度）。
-const vec3 kGrainGrad3[12] = vec3[12](
-    vec3(1.0, 1.0, 0.0), vec3(-1.0, 1.0, 0.0), vec3(1.0, -1.0, 0.0), vec3(-1.0, -1.0, 0.0),
-    vec3(1.0, 0.0, 1.0), vec3(-1.0, 0.0, 1.0), vec3(1.0, 0.0, -1.0), vec3(-1.0, 0.0, -1.0),
-    vec3(0.0, 1.0, 1.0), vec3(0.0, -1.0, 1.0), vec3(0.0, 1.0, -1.0), vec3(0.0, -1.0, -1.0));
-// darktable `_simplex_noise`（Perlin 1998 / Gustavson 型）。六路 if-else 顶点次序逐字照抄；
-// floor() 对应其 FASTFLOOR（两者仅在**精确整数**输入上不同，噪声坐标不可能命中）。
-float grainSimplex3(vec3 v) {
-    const float F3 = 1.0 / 3.0;
-    const float G3 = 1.0 / 6.0;
-    float s = (v.x + v.y + v.z) * F3;
-    vec3 ip = floor(v + vec3(s));
-    float t = (ip.x + ip.y + ip.z) * G3;
-    vec3 x0 = v - ip + vec3(t);
-    int i1, j1, k1, i2, j2, k2;
-    if (x0.x >= x0.y) {
-        if (x0.y >= x0.z)      { i1 = 1; j1 = 0; k1 = 0; i2 = 1; j2 = 1; k2 = 0; }
-        else if (x0.x >= x0.z) { i1 = 1; j1 = 0; k1 = 0; i2 = 1; j2 = 0; k2 = 1; }
-        else                   { i1 = 0; j1 = 0; k1 = 1; i2 = 1; j2 = 0; k2 = 1; }
-    } else {
-        if (x0.y < x0.z)       { i1 = 0; j1 = 0; k1 = 1; i2 = 0; j2 = 1; k2 = 1; }
-        else if (x0.x < x0.z)  { i1 = 0; j1 = 1; k1 = 0; i2 = 0; j2 = 1; k2 = 1; }
-        else                   { i1 = 0; j1 = 1; k1 = 0; i2 = 1; j2 = 1; k2 = 0; }
-    }
-    vec3 x1 = x0 - vec3(float(i1), float(j1), float(k1)) + G3;
-    vec3 x2 = x0 - vec3(float(i2), float(j2), float(k2)) + 2.0 * G3;
-    vec3 x3 = x0 - 1.0 + 3.0 * G3;
-    ivec3 ic = ivec3(ip) & 255;
-    int gi0 = grainPerm(ic.x + grainPerm(ic.y + grainPerm(ic.z))) % 12;
-    int gi1 = grainPerm(ic.x + i1 + grainPerm(ic.y + j1 + grainPerm(ic.z + k1))) % 12;
-    int gi2 = grainPerm(ic.x + i2 + grainPerm(ic.y + j2 + grainPerm(ic.z + k2))) % 12;
-    int gi3 = grainPerm(ic.x + 1 + grainPerm(ic.y + 1 + grainPerm(ic.z + 1))) % 12;
-    float n0 = 0.0, n1 = 0.0, n2 = 0.0, n3 = 0.0;
-    float t0 = 0.6 - dot(x0, x0);
-    if (t0 > 0.0) { t0 *= t0; n0 = t0 * t0 * dot(kGrainGrad3[gi0], x0); }
-    float t1 = 0.6 - dot(x1, x1);
-    if (t1 > 0.0) { t1 *= t1; n1 = t1 * t1 * dot(kGrainGrad3[gi1], x1); }
-    float t2 = 0.6 - dot(x2, x2);
-    if (t2 > 0.0) { t2 *= t2; n2 = t2 * t2 * dot(kGrainGrad3[gi2], x2); }
-    float t3 = 0.6 - dot(x3, x3);
-    if (t3 > 0.0) { t3 *= t3; n3 = t3 * t3 * dot(kGrainGrad3[gi3], x3); }
-    return 32.0 * (n0 + n1 + n2 + n3);
-}
-// darktable `_simplex_2d_noise`：f[]/a[] 逐一内联展开（**无数组、无循环** —— GLSL 三禁）。
-// z = zoom，三个八度各占 z 轴的一个整数标签 ⇒ 互不相关。
-float grainNoise(vec2 p, float z) {
-    return grainSimplex3(vec3(p.x * 0.4910 / z, p.y * 0.4910 / z, 0.0)) * 0.2340
-         + grainSimplex3(vec3(p.x * 0.9441 / z, p.y * 0.9441 / z, 1.0)) * 0.7850
-         + grainSimplex3(vec3(p.x * 1.7280 / z, p.y * 1.7280 / z, 2.0)) * 1.2150;
-}
-// darktable `dt_lut_lookup_2d_1c` 逐字移植：x 轴 ±0.5 偏移、两端 clamp 到 SIZE-1、
-// 索引上界 SIZE-2（末格靠 x_diff/y_diff = 1 外推）。
-float grainLutFetch(vec2 s) {
-    vec2 t = clamp(vec2((s.x + 0.5) * 127.0, s.y * 127.0), 0.0, 127.0);
-    ivec2 i0 = min(ivec2(t), ivec2(126));
-    vec2 f = t - vec2(i0);
-    float l00 = texelFetch(uGrainLut, i0, 0).r;
-    float l01 = texelFetch(uGrainLut, i0 + ivec2(1, 0), 0).r;
-    float l10 = texelFetch(uGrainLut, i0 + ivec2(0, 1), 0).r;
-    float l11 = texelFetch(uGrainLut, i0 + ivec2(1, 1), 0).r;
-    float xy0 = mix(l00, l10, f.y);
-    float xy1 = mix(l01, l11, f.y);
-    return mix(xy0, xy1, f.x);
-}
+
 void main() {
     // 显示域直取：不 decode、不 encode（ADR-7）
     vec3 c = texture(uTex, cropUV(vUV0)).rgb;
@@ -7707,18 +7683,22 @@ void main() {
         float gb = glowFetch(cropUV(vUV0)) * uGlowStrength;
         c = 1.0 - (1.0 - c) * (1.0 - gb);
     }
-    // ── E4-2 暗角（vignette，darktable vignette.c 正圆模型）────────────────
-    // 域 = sRGB 显示域、乘法（ADR-7/ADR-9）：落在 LUT 之前 —— 与 darktable 的
-    // 声明域（non-linear, RGB, display-referred）一致，且放 LUT 前可避免不同
-    // LUT 把同一暗角渐变的形状改掉。
-    // uv 用 vUV0（未 flip 的采样坐标）：暗角径向对称 ⇒ 与 flip 后**逐位等价**，
-    // 同时让拍照/编辑器两条链路的这段代码**逐字相同**（E4-2 验收项）。
+    // ── E4-2 暗角（vignette，线性光域曝光渐变）────────────────
+    // vUV0 makes the mask relative to the output crop and invariant under a flip.
     if (uVigBrightness < 0.0) {
-        vec2 pv = uVigScaleXY * abs(2.0 * vUV0 - 1.0);
-        float cplen = length(pv);                  // shape=1：exp1=2, exp2=1/2
-        float vw = clamp((cplen - uVigDscale) / uVigFscale, 0.0, 1.0);
-        vw = 0.5 - 0.5 * cos(3.14159265 * vw);     // 余弦平滑（darktable 同式）
-        c *= (1.0 + vw * uVigBrightness);
+        vec2 offset = uVigScaleXY * (2.0 * vUV0 - 1.0);
+        float t = clamp((length(offset) - uVigDscale) / uVigFscale, 0.0, 1.0);
+        // Both profiles start with zero slope and reach full loss at the corner.
+        // Feather broadens the transition by mixing in the cubic profile.
+        float coverage = mix(t * t, smoothstep(0.0, 1.0, t), uVigFalloff);
+        float transmission = exp2(uVigBrightness * coverage);
+        // Apply the same exposure change to all three linear RGB channels.
+        // Explicit pair is gated off at strength=0, preserving the disabled path.
+        vec3 vl = mix(pow(max((c + 0.055) / 1.055, 0.0), vec3(2.4)),
+                      c / 12.92, lessThanEqual(c, vec3(0.04045)));
+        vl *= transmission;
+        c = mix(1.055 * pow(max(vl, 0.0), vec3(1.0 / 2.4)) - 0.055,
+                12.92 * vl, lessThanEqual(vl, vec3(0.0031308)));
     }
     // ── U-1 [23][24] 分离色调 + [25] 单色（与 kFsFilm 4486-4493 / 4539 **同式**）──
     // 为什么这三行照抄 kFsFilm：用户 2026-10-11 指令"不统一的要统一掉" —— 效果对齐
@@ -7743,20 +7723,13 @@ void main() {
     }
     // M4：display 域 3D LUT（与 kFsOut 4547 同式；强度 0 ⇒ uLutOn=0 ⇒ 逐像素恒等）
     if (uLutOn > 0.5) c = mix(c, lutApply(c), uLutStrength);
-    // ── E4-3 颗粒（granularity，darktable grain.c）────────────────────────
-    // 坐标 = 像素/短边（uGrainNorm = 1/min(W,H)）⇒ 与像素数无关（ADR-11）；seed 是
-    // **相对** x 偏移（成片按内容派生、预览/编辑器恒 0 ⇒ 取景稳定不闪）。密度调制 =
-    // 相纸响应 LUT：x 轴 = 噪声·strength·0.15（GRAIN_LIGHTNESS_STRENGTH_SCALE），
-    // y 轴 = 显示域 luma（≈ darktable 的 Lab L/100）。LUT 输出单位是 darktable 的
-    // L 单位（100×）⇒ ×0.01 回到显示域。
-    if (uGrainAmount > 0.0) {
-        float strength = uGrainAmount * 0.01;
-        vec2 gp = gl_FragCoord.xy * uGrainNorm + vec2(uGrainSeed, 0.0);
-        float l = dot(c, vec3(0.299, 0.587, 0.114));
-        c += grainLutFetch(vec2(grainNoise(gp, uGrainZoom) * strength * 0.15, l)) * 0.01;
-    }
+    // Display grain is applied by finishGrain after this float style pass.
+
     // TPDF dither ±1LSB（与 kFsOut 4559 同式；RGBA8 量化前）
-    c += (dhash(gl_FragCoord.xy) + dhash(gl_FragCoord.xy + vec2(37.0, 17.0)) - 1.0) / 255.0;
+    if (uOutMax >= 0.0) {
+        float ditherMax = uOutMax > 0.0 ? uOutMax : 255.0;
+        c += (dhash(gl_FragCoord.xy) + dhash(gl_FragCoord.xy + vec2(37.0, 17.0)) - 1.0) / ditherMax;
+    }
     oColor = vec4(clamp(c, 0.0, 1.0), 1.0);
 })";
 
@@ -8046,12 +8019,12 @@ vec3 gamutFit(vec3 c) {
 vec3 workToDisplayLinear(vec3 c) { return gamutFit(workToSrgb(c)); }
 void main() {
     vec3 raw = texture(uTex, vUV0).rgb;
-    vec3 c = srgbEncode(workToDisplayLinear(raw));
+    vec3 c = uStatMode > 1.5 ? raw : srgbEncode(workToDisplayLinear(raw));
     if (uLutOn > 0.5) c = mix(c, lutApply(c), uLutStrength);
     // max 与 luma 都在显示域；sRGB 编码单调 ⇒ CPU 侧按 sRGB EOTF 折回线性后仍是
     // 同一像素的 max 通道值，不是近似。
     float l;
-    if (uStatMode > 0.5) {
+    if (uStatMode > 0.5 && uStatMode < 1.5) {
         // 对数域：enc = (log2(m) + 12) / 20，线性 [2^-12, 2^8] → [0,1]（CPU 侧同式反折）。
         // 取**编码前**的原始 max 通道 —— 这是 uStatMode 存在的全部意义。
         float m = max(max(raw.r, max(raw.g, raw.b)), 1.52587890625e-5);
@@ -9289,7 +9262,7 @@ bool FrameRenderer::init() {
   // 只禁用 Mertens（成片回退 zero 链），不进 init 硬失败判据（照 gainmap 处理）
   const GLuint fs_hdr_mertens = compileShader(GL_FRAGMENT_SHADER, kFsHdrMertens);
   const GLuint fs_amaze_up = compileShader(GL_FRAGMENT_SHADER, kFsAmazeUp);
-  const GLuint fs_raw_dn = compileShader(GL_FRAGMENT_SHADER, kFsRawDenoise);
+  const GLuint fs_raw_dn = compileShader(GL_FRAGMENT_SHADER, kFsRawDenoise.c_str());
   const GLuint fs_chroma_dn = compileShader(GL_FRAGMENT_SHADER, kFsChromaDenoise);
   // 档 A（v0.10.165）：伪彩强度图统计（32×32 网格归约，passChromaDenoise 内）
   const GLuint fs_moire_stat = compileShader(GL_FRAGMENT_SHADER, kFsMoireStat);
@@ -9309,8 +9282,8 @@ bool FrameRenderer::init() {
   // 0.12.133（方案 B 块 3）：短帧真值图 + 全饱和区亮度 inpaint
   const GLuint fs_mfnr_sv = compileShader(GL_FRAGMENT_SHADER, kFsMfnrShortVal);
   const GLuint fs_hl_inp = compileShader(GL_FRAGMENT_SHADER, kFsHlInpaint);
-  const GLuint fs_raw_dn_f = compileShader(GL_FRAGMENT_SHADER, kFsRawDenoiseFused);
-  const GLuint fs_raw_dn_ts = compileShader(GL_FRAGMENT_SHADER, kFsRawDenoiseFusedTs);
+  const GLuint fs_raw_dn_f = compileShader(GL_FRAGMENT_SHADER, kFsRawDenoiseFused.c_str());
+  const GLuint fs_raw_dn_ts = compileShader(GL_FRAGMENT_SHADER, kFsRawDenoiseFusedTs.c_str());
   // NN 降噪 pass（v0.10.102）：域桥 shader（pack/unpack），纯 fragment 低风险
   const GLuint fs_nn_pack = compileShader(GL_FRAGMENT_SHADER, kFsNnPack);
   const GLuint fs_nn_unpack = compileShader(GL_FRAGMENT_SHADER, kFsNnUnpack);
@@ -10179,11 +10152,6 @@ bool FrameRenderer::init() {
   u_out_.tex = glGetUniformLocation(prog_out_, "uTex");
   u_out_.px = glGetUniformLocation(prog_out_, "uPx");
   // E4-3 颗粒（granularity）：与 u_style_ 同名同义（见 FrameRenderer.h 的 u_out_ 注释）
-  u_out_.grain_amount = glGetUniformLocation(prog_out_, "uGrainAmount");
-  u_out_.grain_seed = glGetUniformLocation(prog_out_, "uGrainSeed");
-  u_out_.grain_zoom = glGetUniformLocation(prog_out_, "uGrainZoom");
-  u_out_.grain_norm = glGetUniformLocation(prog_out_, "uGrainNorm");
-  u_out_.grain_lut = glGetUniformLocation(prog_out_, "uGrainLut");
   u_out_.flip_y = glGetUniformLocation(prog_out_, "uFlipY");
   u_out_.zebra = glGetUniformLocation(prog_out_, "uZebra");
   // U-1（期 B 从 u_film_ 挪来）：split + mono 现在由显示域段（kFsOut）消费
@@ -10205,6 +10173,7 @@ bool FrameRenderer::init() {
   u_out_.vig_scale = glGetUniformLocation(prog_out_, "uVigScaleXY");
   u_out_.vig_dscale = glGetUniformLocation(prog_out_, "uVigDscale");
   u_out_.vig_fscale = glGetUniformLocation(prog_out_, "uVigFscale");
+  u_out_.vig_falloff = glGetUniformLocation(prog_out_, "uVigFalloff");
   u_out_.vig_brightness = glGetUniformLocation(prog_out_, "uVigBrightness");
   // U-4 清晰度 + 影调分区 + 褪色（display 域 = OETF 之后，见 kFsOut 的同名声明）
   u_out_.clarity = glGetUniformLocation(prog_out_, "uClarity");
@@ -10225,13 +10194,9 @@ bool FrameRenderer::init() {
 
   // E1-3 编辑器通路（kFsStyle）
   u_style_.tex = glGetUniformLocation(prog_style_, "uTex");
+  u_style_.out_max = glGetUniformLocation(prog_style_, "uOutMax");
   // E4-3 颗粒（granularity）：见 u_out_。旧 uSeed 只服务颗粒（dither 走 dhash）⇒ 由
   // uGrainSeed 取代，无连带影响。
-  u_style_.grain_amount = glGetUniformLocation(prog_style_, "uGrainAmount");
-  u_style_.grain_seed = glGetUniformLocation(prog_style_, "uGrainSeed");
-  u_style_.grain_zoom = glGetUniformLocation(prog_style_, "uGrainZoom");
-  u_style_.grain_norm = glGetUniformLocation(prog_style_, "uGrainNorm");
-  u_style_.grain_lut = glGetUniformLocation(prog_style_, "uGrainLut");
   // E4-5 halation（光晕）：三个 program 的 uniform。**全部逐项独立获取**（无数组：
   // 5 级 sampler 与 5 个权重向量都是独立 uniform —— 移动 GPU 三禁的规避，见
   // kFsHaloMix 顶部注释）。
@@ -10285,6 +10250,7 @@ bool FrameRenderer::init() {
   u_style_.vig_scale = glGetUniformLocation(prog_style_, "uVigScaleXY");
   u_style_.vig_dscale = glGetUniformLocation(prog_style_, "uVigDscale");
   u_style_.vig_fscale = glGetUniformLocation(prog_style_, "uVigFscale");
+  u_style_.vig_falloff = glGetUniformLocation(prog_style_, "uVigFalloff");
   u_style_.vig_brightness = glGetUniformLocation(prog_style_, "uVigBrightness");
   // E2-2 基础调整（ADR §5.6）
   u_style_.ev = glGetUniformLocation(prog_style_, "uEv");
@@ -10421,6 +10387,27 @@ bool FrameRenderer::init() {
 }
 
 void FrameRenderer::release() {
+  glDeleteProgram(m9_reconstruct_program_);
+  glDeleteTextures(1, &m9_sharp_texture_);
+  m9_reconstruct_program_ = m9_sharp_texture_ = 0;
+  glDeleteProgram(digital_viewfinder_program_);
+  const GLuint digitalTextures[] = {digital_viewfinder_lut_, digital_viewfinder_color_, digital_viewfinder_curve_};
+  glDeleteTextures(3, digitalTextures);
+  glDeleteFramebuffers(1, &digital_viewfinder_fbo_);
+  digital_viewfinder_program_ = digital_viewfinder_lut_ = 0;
+  digital_viewfinder_curve_ = 0;
+  digital_viewfinder_color_ = digital_viewfinder_fbo_ = 0;
+  digital_viewfinder_w_ = digital_viewfinder_h_ = 0;
+  digital_viewfinder_profile_.reset();
+  glDeleteProgram(viewfinder_program_);
+  const GLuint viewfinder_textures[] = {viewfinder_lut_, viewfinder_raw_, viewfinder_color_};
+  glDeleteTextures(3, viewfinder_textures);
+  glDeleteFramebuffers(1, &viewfinder_fbo_);
+  viewfinder_program_ = viewfinder_lut_ = viewfinder_raw_ = 0;
+  viewfinder_color_ = viewfinder_fbo_ = 0;
+  viewfinder_recipe_.reset();
+  viewfinder_active_ = false;
+  viewfinder_raw_w_ = viewfinder_raw_h_ = viewfinder_w_ = viewfinder_h_ = 0;
   if (tex_scene_) glDeleteTextures(1, &tex_scene_);
   if (tex_work_) glDeleteTextures(1, &tex_work_);
   releaseHdrProbeTargets();
@@ -10483,6 +10470,16 @@ void FrameRenderer::release() {
   if (lut_tex_) glDeleteTextures(1, &lut_tex_);
   // E4-3 颗粒：相纸 LUT 纹理（128×128 R16F，64KB）+ 失效键复位（下次按需重建）
   if (tex_grain_lut_) glDeleteTextures(1, &tex_grain_lut_);
+  tex_grain_lut_ = 0;
+  if (prog_grain_particles_) glDeleteProgram(prog_grain_particles_);
+  if (prog_grain_blend_) glDeleteProgram(prog_grain_blend_);
+  if (tex_grain_input_) glDeleteTextures(1, &tex_grain_input_);
+  if (fbo_grain_input_) glDeleteFramebuffers(1, &fbo_grain_input_);
+  if (tex_grain_density_) glDeleteTextures(1, &tex_grain_density_);
+  if (fbo_grain_density_) glDeleteFramebuffers(1, &fbo_grain_density_);
+  prog_grain_particles_ = prog_grain_blend_ = 0;
+  tex_grain_input_ = fbo_grain_input_ = tex_grain_density_ = fbo_grain_density_ = 0;
+  grain_width_ = grain_height_ = 0;
   grain_lut_mb_ = -1.0f;
   grain_lut_pivot_ = -1.0f;
   // E4-5 halation：5 级金字塔 + tmp + 全分辨率输出（releaseHaloTargets 同时复位
@@ -11356,6 +11353,7 @@ NnInfoFn FrameRenderer::nnInfoFn() { return nn_info_slot(); }
 bool FrameRenderer::submitFrame(const float* st, int rot, float sx, float sy,
                                 int dst_w, int dst_h, const FilmParams& p,
                                 bool fill_test) {
+  viewfinder_active_ = false;
   if (dst_w <= 0 || dst_h <= 0) return false;
   frames_.fetch_add(1, std::memory_order_relaxed);
   // E4-3 颗粒：预览路径的种子**恒 0** ⇒ 图案不随帧变化。旧实现用 uTime =
@@ -11552,8 +11550,9 @@ bool FrameRenderer::submitStill(const void* y, const void* u, const void* v,
                                 int uv_pix, int rotation, const FilmParams& p,
                                 std::vector<uint8_t>* out_rgba, bool ten_bit) {
   if (w <= 0 || h <= 0 || !y || !u) return false;
-  if (std::lround(p.engine_slot) == kSpektrafilmSlot) {
-    Logger::instance().log(LogLevel::kError, "engine", "spektrafilm.yuv_still_unsupported", "{}");
+  if (std::lround(p.engine_slot) == kSpektrafilmSlot || std::lround(p.engine_slot) == kDigitalSlot) {
+    Logger::instance().log(LogLevel::kError, "engine",
+        std::lround(p.engine_slot) == kDigitalSlot ? "digital.yuv_still_unsupported" : "spektrafilm.yuv_still_unsupported", "{}");
     return false;
   }
   // 卡 H2：10bit 交付前先跑**一次**读回自检（进程级缓存）。失败 ⇒ 拒绝本次 10bit
@@ -12010,7 +12009,9 @@ void FrameRenderer::passRaw(int dst_w, int dst_h, int rot, int cfa,
 // 降噪开时另建 tex_mos_（P0 输出，同 raw 尺寸）。
 bool FrameRenderer::ensureRcdTargets(int w, int h) {
   if (w <= 0 || h <= 0) return false;
-  if (w != rcd_w_ || h != rcd_h_) {
+  const bool native = m9NativeFlags() &
+      (digital::M9WhiteBalance | digital::M9Sharpening | digital::M9HighlightClipping);
+  if (w != rcd_w_ || h != rcd_h_ || native != rcd_m9_precision_) {
     if (tex_dir_) {
       glDeleteTextures(1, &tex_dir_);
       glDeleteFramebuffers(1, &fbo_dir_);
@@ -12026,14 +12027,15 @@ bool FrameRenderer::ensureRcdTargets(int w, int h) {
     // @domain: A2 —— RCD 方向场（色差域的判据量）
     makeTex(&tex_dir_, &fbo_dir_, GL_RGBA16F, w, h);
     // @domain: D2
-    makeTex(&tex_g_, &fbo_g_, GL_RGBA16F, w, h);
+    makeTex(&tex_g_, &fbo_g_, native ? GL_RGBA32F : GL_RGBA16F, w, h);
     // @domain: D2
-    makeTex(&tex_mos_, &fbo_mos_, GL_RGBA16F, w, h);
+    makeTex(&tex_mos_, &fbo_mos_, native ? GL_RGBA32F : GL_RGBA16F, w, h);
     // @domain: D2 —— P3 拆双 pass（v0.10.180）的 3a 中间场：WB 域 RGB（对角段
     // 已填、无 LSC），3b 的交叉轴取数源。源几何（与 tex_g_ 同尺寸同坐标语义）。
-    makeTex(&tex_rcd_a_, &fbo_rcd_a_, GL_RGBA16F, w, h);
+    makeTex(&tex_rcd_a_, &fbo_rcd_a_, native ? GL_RGBA32F : GL_RGBA16F, w, h);
     rcd_w_ = w;
     rcd_h_ = h;
+    rcd_m9_precision_ = native;
   }
   glBindFramebuffer(GL_FRAMEBUFFER, fbo_dir_);
   const bool ok1 = glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
@@ -12093,14 +12095,31 @@ bool FrameRenderer::ensureLocalTarget(int w, int h) {
   return false;
 }
 
+void FrameRenderer::setM9BalanceUniforms(GLuint program, const float black[4], int white,
+                                         const float gains[3], bool active) const {
+  const auto wbLocation = glGetUniformLocation(program, "uM9Wb");
+  const auto exposureLocation = glGetUniformLocation(program, "uM9Exposure");
+  const int flags = active ? m9NativeFlags() : 0;
+  if (!(flags & (digital::M9WhiteBalance | digital::M9ExposureNormalization))) {
+    glUniform4i(wbLocation, 0, 0, 0, -1);
+    glUniform1f(exposureLocation, 1.f);
+    return;
+  }
+  const auto wb = digital::m9::whiteBalance(gains, flags & digital::M9ExposureNormalization);
+  const int pedestal = flags & digital::M9WhiteBalance ? digital::m9::sensorPedestal(black, white) : -1;
+  glUniform4i(wbLocation, wb.request[0], wb.request[1], wb.request[2], pedestal);
+  glUniform1f(exposureLocation, static_cast<float>(wb.common) / digital::m9::kUnity);
+}
+
 // P0：RAW 域同色联合 bilateral → 线性 mosaic（tex_mos_）
 void FrameRenderer::passRawDenoise(int w, int h, int cfa,
                                    const float black_phase[4],
                                    float white_level, const float gains[3],
-                                   const NoiseCoef& nc) {
+                                   const NoiseCoef& nc, bool m9_apply) {
   glBindFramebuffer(GL_FRAMEBUFFER, fbo_mos_);
   glViewport(0, 0, w, h);
   glUseProgram(prog_raw_dn_);
+  setM9BalanceUniforms(prog_raw_dn_, black_phase, static_cast<int>(white_level), gains, m9_apply);
   glActiveTexture(GL_TEXTURE0);
   glBindTexture(GL_TEXTURE_2D, raw_tex_);
   glUniform1i(u_raw_dn_.tex, 0);
@@ -14759,6 +14778,70 @@ void FrameRenderer::passRcdG(int w, int h, int cfa,
 // RCD P3：色度填充（+ LSC）→ **D3**（相机 RGB：LSC 后、CCM 前，写 tex_work_）。
 // 第 4a 期（S14）域拆分：CCM 已移出本 pass（见 kFsCcm / passCcm），本 pass 只负责
 // D2→D3；输出几何仍与 passRaw 一致（kVertRot 旋转，uST 已在 init 置单位阵）。
+bool FrameRenderer::passM9Reconstruct(int w, int h, int cfa, int white, const float black[4],
+                                       int dst_w, int dst_h, int rot, GLuint green, GLuint target,
+                                       bool source_order) {
+  if (!m9_reconstruct_program_) {
+    const GLuint shader = compileShader(GL_FRAGMENT_SHADER, digital::m9::kReconstructionGlsl);
+    if (!shader) return false;
+    m9_reconstruct_program_ = linkProgram(vs_rot_, shader);
+    glDeleteShader(shader);
+    if (!m9_reconstruct_program_) return false;
+  }
+  const auto& profile = *digital_profile_->profile;
+  const auto& options = digital_profile_->options;
+  const bool sharp = options.m9Flags & digital::M9Sharpening;
+  glBindFramebuffer(GL_FRAMEBUFFER, target);
+  glViewport(0, 0, dst_w, dst_h);
+  glUseProgram(m9_reconstruct_program_);
+  const auto uniform = [&](const char* name) { return glGetUniformLocation(m9_reconstruct_program_, name); };
+  const auto texture = [&](int unit, GLuint tex, const char* name) {
+    glActiveTexture(GL_TEXTURE0 + unit);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glUniform1i(uniform(name), unit);
+  };
+  if (!m9_sharp_texture_) glGenTextures(1, &m9_sharp_texture_);
+  texture(0, green, "uGreen");
+  texture(1, hr_src_override_ && !source_order ? hr_src_override_ : tex_mos_, "uMosaic");
+  texture(2, lsc_tex_, "uLsc");
+  texture(3, source_order ? 0 : hl_mask_tex_, "uMask");
+  texture(4, m9_sharp_texture_, "uSharp");
+  if (sharp) {
+    const int iso = digital::m9::sharpeningIsoSlot(options.sensorIso);
+    const int mode = profile.m9SharpModes[options.m9SharpeningLevel * digital::m9::kIso.size() + iso];
+    if (profile.m9SharpTables.empty() || mode < 1 || mode > 7) return false;
+    std::array<std::int16_t, digital::m9::kLutSize> lut{};
+    for (int i = 0; i < digital::m9::kLutSize; ++i)
+      lut[i] = digital::m9::sharpenAdjustment(profile.m9SharpTables[iso * digital::m9::kLutSize + i], mode);
+    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_R16I, digital::m9::kLutSize, 1, 0, GL_RED_INTEGER, GL_SHORT, lut.data());
+  } else {
+    const std::int16_t zero = 0;
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_R16I, 1, 1, 0, GL_RED_INTEGER, GL_SHORT, &zero);
+  }
+  static constexpr float identity[] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
+  glUniformMatrix4fv(uniform("uST"), 1, GL_FALSE, identity);
+  glUniform2f(uniform("uScale"), 1.f, 1.f);
+  glUniform1i(uniform("uRot"), rot);
+  glUniform2i(uniform("uSize"), w, h);
+  glUniform1i(uniform("uRed"), cfa);
+  glUniform1i(uniform("uPedestal"), digital::m9::sensorPedestal(black, white));
+  glUniform1i(uniform("uUseSharp"), sharp);
+  glUniform1i(uniform("uClip"), options.m9Flags & digital::M9HighlightClipping);
+  glUniform1i(uniform("uHasMask"), !source_order && hl_mask_tex_ != 0);
+  glUniform1i(uniform("uSourceOrder"), source_order);
+  glActiveTexture(GL_TEXTURE0);
+  if (still_ctx_) drawStriped();
+  else glDrawArrays(GL_TRIANGLES, 0, 3);
+  return glGetError() == GL_NO_ERROR;
+}
+
 void FrameRenderer::passRcdChroma(int dst_w, int dst_h, int rot, int cfa,
                                   const float black_phase[4],
                                   float white_level, const float gains[3],
@@ -15071,7 +15154,8 @@ bool FrameRenderer::runAmazeCpu(const ChainCtx& c) {
 
 bool FrameRenderer::uploadAmazeTex(const float* rgb, int w, int h) {
   if (rgb == nullptr || w <= 0 || h <= 0) return false;
-  if (tex_amaze_ == 0 || amaze_w_ != w || amaze_h_ != h) {
+  const bool native = (m9NativeFlags() & (digital::M9Sharpening | digital::M9HighlightClipping)) != 0;
+  if (tex_amaze_ == 0 || amaze_w_ != w || amaze_h_ != h || amaze_m9_precision_ != native) {
     if (tex_amaze_) glDeleteTextures(1, &tex_amaze_);
     glGenTextures(1, &tex_amaze_);
     glBindTexture(GL_TEXTURE_2D, tex_amaze_);
@@ -15079,8 +15163,9 @@ bool FrameRenderer::uploadAmazeTex(const float* rgb, int w, int h) {
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB16F, w, h, 0, GL_RGB, GL_FLOAT,
+    glTexImage2D(GL_TEXTURE_2D, 0, native ? GL_RGB32F : GL_RGB16F, w, h, 0, GL_RGB, GL_FLOAT,
                  nullptr);
+    amaze_m9_precision_ = native;
     amaze_w_ = w;
     amaze_h_ = h;
   }
@@ -15090,6 +15175,10 @@ bool FrameRenderer::uploadAmazeTex(const float* rgb, int w, int h) {
   // 0.12.151：上传走 **GL_HALF_FLOAT**（75MB 而非 150MB）。目标纹理本就是
   // RGB16F，用 GL_FLOAT 上传意味着驱动要对 12.5M 像素做一次 float→half 转换，
   // 真机实测这段是 amazeMs 的大头之一。CPU 侧先转好再传，语义完全等价。
+  if (native) {
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RGB, GL_FLOAT, rgb);
+    return glGetError() == GL_NO_ERROR;
+  }
   std::vector<unsigned short> hbuf(static_cast<size_t>(w) * h * 3);
   for (size_t k = 0; k < hbuf.size(); ++k)
     hbuf[k] = grain::floatToHalf(rgb[k]);
@@ -15128,12 +15217,14 @@ bool FrameRenderer::runAmazeFromMosaic(const ChainCtx& c) {
     // 无效数据（0.12.147 首次接入时成片**全红**，正是这条）。HALF_FLOAT 是本项目
     // 已在用的组合（logPassDiag 一直这样读 RGBA16F 诊断像素）。
     std::vector<unsigned short> buf(static_cast<size_t>(w) * rows * 4);
+    std::vector<float> fp32(rcd_m9_precision_ ? static_cast<size_t>(w) * rows * 4 : 0);
     float vmin = 1e30f, vmax = -1e30f;
     bool ok = true;
     for (int y0 = 0; y0 < h; y0 += rows) {
       const int nr = std::min(rows, h - y0);
       glPixelStorei(GL_PACK_ALIGNMENT, 4);
-      glReadPixels(0, y0, w, nr, GL_RGBA, GL_HALF_FLOAT, buf.data());
+      if (rcd_m9_precision_) glReadPixels(0, y0, w, nr, GL_RGBA, GL_FLOAT, fp32.data());
+      else glReadPixels(0, y0, w, nr, GL_RGBA, GL_HALF_FLOAT, buf.data());
       if (glGetError() != GL_NO_ERROR) { ok = false; break; }
       for (int i = 0; i < nr; ++i) {
         const int y = y0 + i;
@@ -15146,8 +15237,8 @@ bool FrameRenderer::runAmazeFromMosaic(const ChainCtx& c) {
           // mosaic ⇒ 成片全红（0.12.148 的回归）。
           const int k = ((y & 1) << 1) | (x & 1);
           const int ch = pattern[k];
-          const float v =
-              halfToFloat(buf[(static_cast<size_t>(i) * w + x) * 4 + ch]);
+          const size_t sample = (static_cast<size_t>(i) * w + x) * 4 + ch;
+          const float v = rcd_m9_precision_ ? fp32[sample] : halfToFloat(buf[sample]);
           // 0.12.154：**除以该通道 WB 增益**，把输入域还原到 AMaZE 的前提
           // 「所有通道满阱相同」。LibRaw 版写死 initialGain = max(pre_mul)、
           // clip_pt = 1/initialGain —— 那是**标量**；而 tex_mos_ 是逐通道 WB 后
@@ -15196,7 +15287,8 @@ bool FrameRenderer::runAmazeFromMosaic(const ChainCtx& c) {
   // RCD，所以不乘 LSC 就等于**整档没有镜头阴影矫正** —— 四角变暗、亮度分布
   // 偏离，Mertens 的融合权重随之失真（0.12.149 的 HDR 观感异常）。
   // 网格双线性，口径与 kFsRaw/kFsRcd 的 lscAt 逐字一致。
-  if (c.amaze_lsc && c.lsc_cols > 1 && c.lsc_rows > 1) {
+  if (!(m9NativeFlags() & (digital::M9Sharpening | digital::M9HighlightClipping)) &&
+      c.amaze_lsc && c.lsc_cols > 1 && c.lsc_rows > 1) {
     const int lw = c.lsc_cols, lh = c.lsc_rows;
     for (int y = 0; y < h; ++y) {
       const float gy = ((static_cast<float>(y) + 0.5f) / h) * lh - 0.5f;
@@ -15262,6 +15354,506 @@ void FrameRenderer::passAmazeUp(int dst_w, int dst_h, int rot) {
 
 // RAW 静拍端到端：u16 Bayer 上传 → passRaw（黑阶/WB/demosaic/CCM）→
 // passFilm/passOutput 汇流胶片链 → RGBA8 读回。旋转/换轴逻辑与 submitStill 一致。
+// Rec.2020 scene-linear to display sRGB. The log shaper keeps the cube
+// dense near black and retains headroom through the film shoulder.
+constexpr int kViewfinderCube = 49;
+constexpr double kViewfinderShaper = 64.0;
+constexpr double kViewfinderMax = 64.0;
+
+bool FrameRenderer::prepareViewfinderLut() {
+  using namespace spektrafilm;
+  if (!spektrafilm_profile_) return false;
+  if (viewfinder_lut_ && viewfinder_recipe_ == spektrafilm_profile_) return true;
+  const auto start = std::chrono::steady_clock::now();
+  try {
+    auto look = *spektrafilm_profile_;
+    // Bake uniform color patches. DIR keeps local inhibition and glare keeps
+    // its mean flare. Spatial spread, scanner sharpening and grain require
+    // actual image neighborhoods and remain in the still renderer.
+    look.captureExposureEv = 0.0;
+    look.lensBlurUm = 0.0;
+    look.halation.active = false;
+    look.dir.diffusionUm = 0.0;
+    look.grain.active = false;
+    look.glare.blurPx = 0.0;
+    look.scanLensBlur = look.unsharpAmount = 0.0;
+    constexpr int side = kViewfinderCube;
+    constexpr int count = side * side * side;
+    std::array<double, side> axis{};
+    for (int i = 0; i < side; ++i) {
+      axis[i] = std::expm1(std::log1p(kViewfinderMax * kViewfinderShaper) * i / (side - 1)) /
+                kViewfinderShaper;
+    }
+    std::vector<Triplet> patches(count);
+    for (int i = 0; i < count; ++i)
+      patches[i] = {axis[i % side], axis[i / side % side], axis[i / (side * side)]};
+    const std::vector<double> glare(look.glare.active ? count : 0, look.glare.percent);
+    const auto backend = hasSpectralBackend(SpectralBackend::AdvSimd) ? SpectralBackend::AdvSimd
+                                                                     : SpectralBackend::Scalar;
+    if (!renderNegativeSrgb(patches, side * side, side, look, backend, {8, 1, 8, 1},
+                            0, 0, nullptr, nullptr, glare)) return false;
+    std::vector<uint32_t> pixels(count);
+    for (int i = 0; i < count; ++i) {
+      uint32_t packed = 3u << 30;
+      for (int c = 0; c < 3; ++c) {
+        if (!std::isfinite(patches[i][c])) return false;
+        packed |= static_cast<uint32_t>(std::lround(1023.0 * std::clamp(patches[i][c], 0.0, 1.0)))
+                  << (10 * c);
+      }
+      pixels[i] = packed;
+    }
+    if (!viewfinder_lut_) {
+      glGenTextures(1, &viewfinder_lut_);
+      glBindTexture(GL_TEXTURE_3D, viewfinder_lut_);
+      glTexStorage3D(GL_TEXTURE_3D, 1, GL_RGB10_A2, side, side, side);
+      glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+      glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+      glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+      glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+      glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_R, GL_CLAMP_TO_EDGE);
+    } else {
+      glBindTexture(GL_TEXTURE_3D, viewfinder_lut_);
+    }
+    glTexSubImage3D(GL_TEXTURE_3D, 0, 0, 0, 0, side, side, side, GL_RGBA,
+                    GL_UNSIGNED_INT_2_10_10_10_REV, pixels.data());
+    if (glGetError() != GL_NO_ERROR) return false;
+    viewfinder_recipe_ = spektrafilm_profile_;
+    const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start);
+    Logger::instance().log(LogLevel::kInfo, "engine", "spektrafilm.preview_cube",
+        R"({"side":)" + std::to_string(side) + R"(,"ms":)" + std::to_string(ms.count()) + "}");
+    return true;
+  } catch (const std::exception&) {
+    Logger::instance().log(LogLevel::kError, "engine", "spektrafilm.preview_cube_failed", "{}");
+    return false;
+  }
+}
+
+bool FrameRenderer::prepareDigitalViewfinderLut() {
+  if (!digital_profile_ || !digital_profile_->profile) return false;
+  const auto profile = digital_profile_->profile;
+  if ((profile->firmware ? digital_viewfinder_curve_ : digital_viewfinder_lut_) &&
+      digital_viewfinder_profile_ == profile) return true;
+  if (!digital::validate(*profile)) return false;
+  if (profile->firmware) {
+    if (!digital_profile_->options.hasCameraTransform) return false;
+    std::array<float, 2048> curve;
+    std::copy(profile->curve.begin(), profile->curve.end(), curve.begin());
+    GLuint texture = 0;
+    glGenTextures(1, &texture);
+    glBindTexture(GL_TEXTURE_2D, texture);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+    glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
+    glPixelStorei(GL_UNPACK_SKIP_ROWS, 0);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_R32F, 1024, 2, 0, GL_RED, GL_FLOAT, curve.data());
+    if (glGetError() != GL_NO_ERROR) { glDeleteTextures(1, &texture); return false; }
+    glDeleteTextures(1, &digital_viewfinder_curve_);
+    digital_viewfinder_curve_ = texture;
+    digital_viewfinder_profile_ = profile;
+    return true;
+  }
+  GLint maxSide = 0;
+  glGetIntegerv(GL_MAX_3D_TEXTURE_SIZE, &maxSide);
+  if (profile->side > static_cast<unsigned>(maxSide)) return false;
+  const float scale = static_cast<float>(profile->shaperScale);
+  const float maximum = static_cast<float>(profile->shaperMax);
+  const float inverseLog = static_cast<float>(1.0 / std::log2(1.0 + profile->shaperScale * profile->shaperMax));
+  if (!std::isfinite(scale) || scale <= 0 || !std::isfinite(maximum) || maximum <= 0 ||
+      !std::isfinite(scale * maximum) || !std::isfinite(inverseLog) || inverseLog <= 0) return false;
+  try {
+    std::vector<float> rgba(profile->lut.size() * 4, 1.0f);
+    for (std::size_t i = 0; i < profile->lut.size(); ++i)
+      for (int c = 0; c < 3; ++c) rgba[4 * i + c] = static_cast<float>(profile->lut[i][c]);
+    GLuint texture = 0;
+    glGenTextures(1, &texture);
+    glBindTexture(GL_TEXTURE_3D, texture);
+    glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_R, GL_CLAMP_TO_EDGE);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+    glPixelStorei(GL_UNPACK_IMAGE_HEIGHT, 0);
+    glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
+    glPixelStorei(GL_UNPACK_SKIP_ROWS, 0);
+    glPixelStorei(GL_UNPACK_SKIP_IMAGES, 0);
+    const auto side = static_cast<GLsizei>(profile->side);
+    glTexImage3D(GL_TEXTURE_3D, 0, GL_RGBA32F, side, side, side, 0, GL_RGBA, GL_FLOAT, rgba.data());
+    if (glGetError() != GL_NO_ERROR) {
+      glDeleteTextures(1, &texture);
+      return false;
+    }
+    glDeleteTextures(1, &digital_viewfinder_lut_);
+    digital_viewfinder_lut_ = texture;
+    digital_viewfinder_profile_ = profile;
+    Logger::instance().log(LogLevel::kInfo, "engine", "digital.preview_lut",
+        "{\"side\":" + std::to_string(side) + ",\"storage\":\"rgba32f\",\"interpolation\":\"tetrahedral\"}");
+    return true;
+  } catch (const std::exception& e) {
+    Logger::instance().log(LogLevel::kError, "engine", "digital.preview_lut_failed",
+        "{\"error\":\"" + jsonEscape(e.what()) + "\"}");
+    return false;
+  }
+}
+
+// Digital colour output is encoded sRGB. The shared style pass operates in
+// that domain, after firmware processing and before the final 8/10bit packing.
+static bool digitalStyleActive(const FilmParams& p) {
+  return p.contrast != 1.f || p.sat_shadow != 1.f || p.sat_mid != 1.f || p.sat_high != 1.f ||
+      p.split_warm != 0.f || p.split_cool != 0.f || p.monochrome > 0.f ||
+      p.grain_amount > 0.f || p.halation_strength > 0.f || p.glow_strength > 0.f ||
+      p.vignette_strength < 0.f || p.clarity > 0.f || p.highlights != 0.f ||
+      p.shadows != 0.f || p.whites != 0.f || p.blacks != 0.f || p.fade > 0.f;
+}
+
+bool FrameRenderer::applyDigitalStyle(std::span<digital::Triplet> image, int width, int height,
+                                     const FilmParams& film, float out_max, bool reference) {
+  if (!digitalStyleActive(film)) return true;
+  if (!prog_style_ || width <= 0 || height <= 0 || image.size() != std::size_t(width)*height) return false;
+  FilmParams post = film;
+  // Capture EV and same-frame WB have already been applied in RAW. Never apply
+  // them again in display space, nor import a second filmic curve or legacy LUT.
+  const FilmParams defaults;
+  post.exposure_ev = post.temp_mired = post.tint = 0.f;
+  post.wb_r = post.wb_g = post.wb_b = 1.f;
+  std::copy(std::begin(defaults.shoulder), std::end(defaults.shoulder), post.shoulder);
+  std::copy(std::begin(defaults.toe), std::end(defaults.toe), post.toe);
+  post.filmic_black_ev = defaults.filmic_black_ev;
+  post.filmic_white_ev = defaults.filmic_white_ev;
+  post.lut_strength = post.local_type = 0.f;
+  if (reference) {
+    post.clarity = post.grain_amount = post.halation_strength = post.glow_strength = 0.f;
+    post.vignette_strength = 0.f;
+  }
+  // Isolate this auxiliary pass from RAW/HDR and viewfinder state. All exits,
+  // including failed allocations/readbacks, restore the caller's GL bindings.
+  struct State {
+    GLint active, program, draw, read, viewport[4], pack, unpack;
+    GLint pixel[8], textures[6][2];
+    GLuint source=0, output=0, fbo=0;
+    State() {
+      glGetIntegerv(GL_ACTIVE_TEXTURE,&active); glGetIntegerv(GL_CURRENT_PROGRAM,&program);
+      glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING,&draw); glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING,&read);
+      glGetIntegerv(GL_VIEWPORT,viewport);
+      glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING,&pack); glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING,&unpack);
+      const GLenum names[]{GL_PACK_ALIGNMENT,GL_PACK_ROW_LENGTH,GL_PACK_SKIP_ROWS,GL_PACK_SKIP_PIXELS,
+                           GL_UNPACK_ALIGNMENT,GL_UNPACK_ROW_LENGTH,GL_UNPACK_SKIP_ROWS,GL_UNPACK_SKIP_PIXELS};
+      glBindBuffer(GL_PIXEL_PACK_BUFFER,0); glBindBuffer(GL_PIXEL_UNPACK_BUFFER,0);
+      for (int i=0;i<8;++i) {glGetIntegerv(names[i],&pixel[i]); glPixelStorei(names[i],i%4==0 ? 1 : 0);}
+      for (int i=0;i<6;++i) {
+        glActiveTexture(GL_TEXTURE0+i);
+        glGetIntegerv(GL_TEXTURE_BINDING_2D,&textures[i][0]);
+        glGetIntegerv(GL_TEXTURE_BINDING_3D,&textures[i][1]);
+      }
+      glActiveTexture(GL_TEXTURE0);
+    }
+    ~State() {
+      glBindFramebuffer(GL_DRAW_FRAMEBUFFER,draw); glBindFramebuffer(GL_READ_FRAMEBUFFER,read);
+      glDeleteFramebuffers(1,&fbo); glDeleteTextures(1,&source); glDeleteTextures(1,&output);
+      for (int i=0;i<6;++i) {
+        glActiveTexture(GL_TEXTURE0+i); glBindTexture(GL_TEXTURE_2D,textures[i][0]);
+        glBindTexture(GL_TEXTURE_3D,textures[i][1]);
+      }
+      glActiveTexture(active); glUseProgram(program); glViewport(viewport[0],viewport[1],viewport[2],viewport[3]);
+      const GLenum names[]{GL_PACK_ALIGNMENT,GL_PACK_ROW_LENGTH,GL_PACK_SKIP_ROWS,GL_PACK_SKIP_PIXELS,
+                           GL_UNPACK_ALIGNMENT,GL_UNPACK_ROW_LENGTH,GL_UNPACK_SKIP_ROWS,GL_UNPACK_SKIP_PIXELS};
+      for(int i=0;i<8;++i) glPixelStorei(names[i],pixel[i]);
+      glBindBuffer(GL_PIXEL_PACK_BUFFER,pack); glBindBuffer(GL_PIXEL_UNPACK_BUFFER,unpack);
+    }
+  } state;
+  const auto texture = [&](GLuint& id) {
+    glGenTextures(1,&id); glBindTexture(GL_TEXTURE_2D,id);
+    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);
+    glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA32F,width,height,0,GL_RGBA,GL_FLOAT,nullptr);
+  };
+  texture(state.source); texture(state.output);
+  glGenFramebuffers(1,&state.fbo); glBindFramebuffer(GL_FRAMEBUFFER,state.fbo);
+  glFramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,state.output,0);
+  if (glCheckFramebufferStatus(GL_FRAMEBUFFER)!=GL_FRAMEBUFFER_COMPLETE || glGetError()!=GL_NO_ERROR) return false;
+  // Bound staging memory rather than holding another full-frame RGBA buffer.
+  const int rows = std::min(height,32);
+  std::vector<float> stripe(std::size_t(width)*rows*4,1.f);
+  glBindTexture(GL_TEXTURE_2D,state.source);
+  for(int y=0;y<height;y+=rows) {
+    const int n=std::min(rows,height-y);
+    for(int i=0;i<width*n;++i) for(int c=0;c<3;++c) stripe[4*i+c]=image[std::size_t(y)*width+i][c];
+    glTexSubImage2D(GL_TEXTURE_2D,0,0,y,width,n,GL_RGBA,GL_FLOAT,stripe.data());
+  }
+  passStyle(width,height,nullptr,0,post,state.source,state.fbo,width,height,out_max);
+  // Enabled optical effects must really execute; don't silently return a frame
+  // whose saved parameter values describe effects that failed to allocate.
+  if ((post.halation_strength>0.f && !halo_on_) || (post.glow_strength>0.f && !glow_on_)) return false;
+  glBindFramebuffer(GL_FRAMEBUFFER,state.fbo);
+  for(int y=0;y<height;y+=rows) {
+    const int n=std::min(rows,height-y);
+    glReadPixels(0,y,width,n,GL_RGBA,GL_FLOAT,stripe.data());
+    if(glGetError()!=GL_NO_ERROR) return false;
+    for(int i=0;i<width*n;++i) for(int c=0;c<3;++c) {
+      const float v=stripe[4*i+c]; if(!std::isfinite(v)) return false;
+      image[std::size_t(y)*width+i][c]=v;
+    }
+  }
+  Logger::instance().log(LogLevel::kInfo,"engine","digital.style",
+      "{\"reference\":"+std::string(reference?"true":"false")+",\"bits\":"+
+      std::to_string(out_max>255.f?10:8)+",\"storage\":\"rgba32f\",\"halo\":"+
+      std::to_string(post.halation_strength>0.f)+",\"glow\":"+std::to_string(post.glow_strength>0.f)+
+      ",\"vignette\":"+std::to_string(post.vignette_strength)+",\"radius\":"+
+      std::to_string(post.vignette_radius)+",\"feather\":"+std::to_string(post.vignette_feather)+"}");
+  return true;
+}
+
+bool FrameRenderer::finishDigitalViewfinder(int width, int height, const FilmParams& film) {
+  try {
+    const auto count = static_cast<std::size_t>(width) * height;
+    std::vector<float> rgba(count * 4);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+    glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    glPixelStorei(GL_PACK_ROW_LENGTH, 0);
+    glPixelStorei(GL_PACK_SKIP_PIXELS, 0);
+    glPixelStorei(GL_PACK_SKIP_ROWS, 0);
+    glReadPixels(0, 0, width, height, GL_RGBA, GL_FLOAT, rgba.data());
+    if (glGetError() != GL_NO_ERROR) return false;
+    std::vector<digital::Triplet> image(count);
+    for (std::size_t i = 0; i < count; ++i) image[i] = {rgba[4*i], rgba[4*i+1], rgba[4*i+2]};
+    spektrafilm::ScopedPixelWorkers workers(4);
+    if (!digital::sharpenSrgb(image, width, height, digital_profile_->options, 4)) return false;
+    grain_seed_ = 0.0f; // Stable pattern while composing.
+    if (!applyDigitalStyle(image, width, height, film, 255.0f)) return false;
+    std::vector<std::uint8_t> bytes(count * 4, 255);
+    for (int y = 0; y < height; ++y) for (int x = 0; x < width; ++x) {
+      const auto i = static_cast<std::size_t>(y) * width + x;
+      auto color = image[i];
+      if (film.zebra_thr > 0 && 0.2126*color[0] + 0.7152*color[1] + 0.0722*color[2] >= film.zebra_thr) {
+        const double phase = double(x-y) / 6.0;
+        const double stripe = phase - std::floor(phase) >= 0.5 ? 1.0 : 0.0;
+        for (auto& c : color) c = 0.1*c + 0.9*stripe;
+      }
+      for (int c = 0; c < 3; ++c) bytes[4*i+c] = static_cast<std::uint8_t>(std::floor(color[c]*255.0 + 0.5));
+    }
+    glBindTexture(GL_TEXTURE_2D, viewfinder_color_);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+    glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
+    glPixelStorei(GL_UNPACK_SKIP_ROWS, 0);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, bytes.data());
+    glBindFramebuffer(GL_FRAMEBUFFER, viewfinder_fbo_);
+    return glGetError() == GL_NO_ERROR;
+  } catch (const std::exception& e) {
+    Logger::instance().log(LogLevel::kError, "engine", "digital.preview_sharpen_failed",
+        "{\"error\":\"" + jsonEscape(e.what()) + "\"}");
+    return false;
+  }
+}
+
+bool FrameRenderer::drawSpectralViewfinder(
+    const void* raw, int w, int h, int stride, int cfa, const float* black, int white,
+    const float* neutral, const float* ccm, const float* lsc, int lsc_cols, int lsc_rows,
+    const FilmParams& film, int dst_w, int dst_h, int rotation, float zoom, bool mirror,
+    std::vector<uint8_t>* readback) {
+  viewfinder_active_ = false;
+  if (!raw || w < 2 || h < 2 || stride < w || cfa < 0 || cfa > 3 || white <= 0 ||
+      dst_w <= 0 || dst_h <= 0 || !std::isfinite(zoom) || zoom < 1.0f) return false;
+  while (glGetError() != GL_NO_ERROR) {}
+  glActiveTexture(GL_TEXTURE0);
+  glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+  const bool isDigital = std::lround(film.engine_slot) == kDigitalSlot;
+  if (!(isDigital ? prepareDigitalViewfinderLut() : prepareViewfinderLut())) return false;
+  GLuint& program = isDigital ? digital_viewfinder_program_ : viewfinder_program_;
+  if (!program) {
+    const GLuint fs = compileShader(GL_FRAGMENT_SHADER,
+        isDigital ? digitalViewfinderShader().c_str() : kFsSpectralViewfinder);
+    if (!fs) return false;
+    program = linkProgram(vs_rot_, fs);
+    glDeleteShader(fs);
+    if (!program) return false;
+  }
+
+  if (!viewfinder_raw_) glGenTextures(1, &viewfinder_raw_);
+  glBindTexture(GL_TEXTURE_2D, viewfinder_raw_);
+  if (w != viewfinder_raw_w_ || h != viewfinder_raw_h_) {
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_R16UI, w, h, 0, GL_RED_INTEGER, GL_UNSIGNED_SHORT, nullptr);
+    viewfinder_raw_w_ = w;
+    viewfinder_raw_h_ = h;
+  }
+  if (!uploadRawTex(viewfinder_raw_, raw, w, h, stride)) return false;
+
+  float wb[3];
+  wbTempTint(film, wb);
+  glActiveTexture(GL_TEXTURE1);
+  const auto rc = prepareRawCommon(neutral[0], neutral[1], neutral[2], wb[0], wb[1], wb[2],
+                                   ccm, lsc, lsc_cols, lsc_rows);
+  const bool m9Spatial = isDigital && (m9NativeFlags() & (digital::M9Sharpening | digital::M9HighlightClipping));
+  if (m9Spatial) {
+    const auto oldTexture = raw_tex_;
+    const int oldWidth = raw_w_, oldHeight = raw_h_;
+    const auto oldHighlightSource = hr_src_override_;
+    raw_tex_ = viewfinder_raw_;
+    raw_w_ = w;
+    raw_h_ = h;
+    hr_src_override_ = 0;
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_BLEND);
+    glDisable(GL_DEPTH_TEST);
+    glActiveTexture(GL_TEXTURE0);
+    bool ok = ensureRcdTargets(w, h);
+    if (ok) {
+      const NoiseCoef noDenoise{};
+      passRawDenoise(w, h, cfa, black, white, rc.gains, noDenoise);
+      passRcdDir(w, h, cfa, black, white, rc.gains, true);
+      passRcdG(w, h, cfa, black, white, rc.gains, true, film.rcd_g_orig);
+      ok = passM9Reconstruct(w, h, cfa, white, black, w, h, 0, tex_g_, fbo_rcd_a_, true);
+    }
+    raw_tex_ = oldTexture;
+    raw_w_ = oldWidth;
+    raw_h_ = oldHeight;
+    hr_src_override_ = oldHighlightSource;
+    if (!ok) return false;
+  }
+  glActiveTexture(GL_TEXTURE0);
+  glBindTexture(GL_TEXTURE_2D, viewfinder_raw_);
+  glActiveTexture(GL_TEXTURE1);
+  glBindTexture(GL_TEXTURE_2D, lsc_tex_);
+  const int side = std::max(dst_w, dst_h);
+  const int preview_w = std::max(1, std::min(dst_w, 720 * dst_w / side));
+  const int preview_h = std::max(1, std::min(dst_h, 720 * dst_h / side));
+  glActiveTexture(GL_TEXTURE2);
+  if (!viewfinder_fbo_ || viewfinder_w_ != preview_w || viewfinder_h_ != preview_h) {
+    makeTex(&viewfinder_color_, &viewfinder_fbo_, GL_RGBA8, preview_w, preview_h);
+    viewfinder_w_ = preview_w;
+    viewfinder_h_ = preview_h;
+  } else {
+    glBindFramebuffer(GL_FRAMEBUFFER, viewfinder_fbo_);
+  }
+  const bool digitalStyle = isDigital && digitalStyleActive(film);
+  bool digitalSharpen = false;
+  if (isDigital) {
+    const auto& options = digital_profile_->options;
+    const double sigma = options.sharpRadius * std::max(preview_w, preview_h) / 4000.0;
+    if (!std::isfinite(sigma) || !std::isfinite(options.sharpAmount) || options.sharpAmount < 0 || sigma < 0)
+      return false;
+    digitalSharpen = options.sharpAmount > 0 && !spektrafilm::gaussianBlurIsIdentity(sigma);
+    if (digitalSharpen || digitalStyle) {
+      if (!digital_viewfinder_fbo_ || digital_viewfinder_w_ != preview_w || digital_viewfinder_h_ != preview_h) {
+        makeTex(&digital_viewfinder_color_, &digital_viewfinder_fbo_, GL_RGBA32F, preview_w, preview_h);
+        digital_viewfinder_w_ = preview_w;
+        digital_viewfinder_h_ = preview_h;
+      } else glBindFramebuffer(GL_FRAMEBUFFER, digital_viewfinder_fbo_);
+      if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) return false;
+    }
+  }
+  glBindTexture(GL_TEXTURE_3D, isDigital ? digital_viewfinder_lut_ : viewfinder_lut_);
+  glDisable(GL_SCISSOR_TEST);
+  glDisable(GL_BLEND);
+  glDisable(GL_DEPTH_TEST);
+  glViewport(0, 0, preview_w, preview_h);
+  glUseProgram(program);
+  const auto uniform = [&](const char* name) { return glGetUniformLocation(program, name); };
+  glUniform1i(uniform("uRaw"), 0);
+  glUniform1i(uniform("uLsc"), 1);
+  glUniform1i(uniform("uRecipe"), 2);
+  if (isDigital) {
+    const auto& profile = *digital_profile_->profile;
+    glUniform1i(uniform("uFirmware"), profile.firmware);
+    const int flags = m9NativeFlags();
+    const int common = digital::m9::whiteBalance(rc.gains, flags & digital::M9ExposureNormalization).common;
+    glUniform1i(uniform("uM9Balanced"), (flags & digital::M9WhiteBalance) || common != digital::m9::kUnity);
+    glUniform1i(uniform("uM9Spatial"), m9Spatial);
+    glActiveTexture(GL_TEXTURE5);
+    glBindTexture(GL_TEXTURE_2D, m9Spatial ? tex_rcd_a_ : 0);
+    glUniform1i(uniform("uM9Scene"), 5);
+    setM9BalanceUniforms(program, black, white, rc.gains, true);
+    glUniform1i(uniform("uArriLogC4"), profile.arriLogC4);
+    if (profile.arriLogC4) {
+      const auto& m = digital::kAwg4FromRec2020;
+      float columns[9];
+      for (int r = 0; r < 3; ++r) for (int c = 0; c < 3; ++c)
+        columns[3*c+r] = static_cast<float>(m[3*r+c]);
+      glUniformMatrix3fv(uniform("uAwg4FromRec2020"), 1, GL_FALSE, columns);
+      const auto [a, b, offset, cut, slope] = digital::kLogC4;
+      glUniform3f(uniform("uLogC4"), a, b / 14.0, offset);
+      glUniform2f(uniform("uLogC4Toe"), cut, slope);
+    }
+    glUniform1i(uniform("uFirmwareCurve"), 3);
+    if (profile.firmware) {
+      glActiveTexture(GL_TEXTURE3);
+      glBindTexture(GL_TEXTURE_2D, digital_viewfinder_curve_);
+      const auto& transform = digital_profile_->options.workingToCamera;
+      float columns[9];
+      for (int r = 0; r < 3; ++r) for (int c = 0; c < 3; ++c)
+        columns[3*c+r] = static_cast<float>(transform[3*r+c]);
+      glUniformMatrix3fv(uniform("uWorkingToCamera"), 1, GL_FALSE, columns);
+      GLint matrices[18];
+      std::copy(profile.matrices.begin(), profile.matrices.end(), matrices);
+      glUniform3iv(uniform("uFirmwareA[0]"), 3, matrices);
+      glUniform3iv(uniform("uFirmwareB[0]"), 3, matrices+9);
+    }
+  }
+  glUniform1i(uniform("uCfa"), cfa);
+  glUniform4fv(uniform("uBlack"), 1, black);
+  float ranges[4];
+  for (int i = 0; i < 4; ++i) ranges[i] = 1.0f / std::max(white - black[i], 1.0f);
+  glUniform4fv(uniform("uInvRange"), 1, ranges);
+  glUniform3fv(uniform("uGain"), 1, rc.gains);
+  const float* m = rc.ccm;
+  const float cols[] = {m[0], m[3], m[6], m[1], m[4], m[7], m[2], m[5], m[8]};
+  glUniformMatrix3fv(uniform("uCcm"), 1, GL_FALSE, cols);
+  const double ev = film.exposure_ev + (isDigital ? digital_profile_->profile->exposureEv : 0.0);
+  const float gain = static_cast<float>(std::exp2(ev));
+  if (isDigital && (!std::isfinite(gain) || gain <= 0)) return false;
+  glUniform1f(uniform("uExposure"), gain);
+  glUniform1f(uniform("uZebra"), (digitalSharpen || digitalStyle) ? 0.0f : film.zebra_thr);
+  if (isDigital) {
+    const auto& profile = *digital_profile_->profile;
+    glUniform3f(uniform("uShaper"), profile.shaperScale,
+        1.0 / std::log2(1.0 + profile.shaperScale * profile.shaperMax), profile.shaperMax);
+  } else {
+    glUniform3f(uniform("uShaper"), kViewfinderShaper,
+        1.0 / std::log2(1.0 + kViewfinderMax * kViewfinderShaper), 0.5f / kViewfinderCube);
+  }
+
+  const bool swapped = rotation % 2 != 0;
+  const float aspect = (float)dst_w / dst_h;
+  const float sensor_aspect = (float)w / h;
+  const float crop_aspect = swapped ? 1.0f / aspect : aspect;
+  const float sx = std::min(1.0f, crop_aspect / sensor_aspect) / zoom;
+  const float sy = std::min(1.0f, sensor_aspect / crop_aspect) / zoom;
+  static constexpr float identity[] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
+  glUniformMatrix4fv(uniform("uST"), 1, GL_FALSE, identity);
+  glUniform1i(uniform("uRot"), rotation);
+  glUniform2f(uniform("uScale"), sx, sy);
+  glDrawArrays(GL_TRIANGLES, 0, 3);
+  if ((digitalSharpen || digitalStyle) && !finishDigitalViewfinder(preview_w, preview_h, film)) return false;
+  if (readback) {
+    readback->resize(static_cast<size_t>(preview_w) * preview_h * 4);
+    glReadPixels(0, 0, preview_w, preview_h, GL_RGBA, GL_UNSIGNED_BYTE, readback->data());
+  } else {
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+    glBlitFramebuffer(mirror ? preview_w : 0, 0, mirror ? 0 : preview_w, preview_h,
+                      0, 0, dst_w, dst_h, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+  }
+  glBindFramebuffer(GL_FRAMEBUFFER, 0);
+  glActiveTexture(GL_TEXTURE0);
+  const auto error = glGetError();
+  if (error != GL_NO_ERROR) {
+    Logger::instance().log(LogLevel::kError, "engine", isDigital ? "digital.preview_gl_error" : "spektrafilm.preview_gl_error",
+        R"({"error":)" + std::to_string(error) + "}");
+  }
+  viewfinder_active_ = error == GL_NO_ERROR;
+  return viewfinder_active_;
+}
+
 bool FrameRenderer::submitRaw(const void* raw, int w, int h, int row_stride_px,
                               int cfa, const float black_phase[4],
                               int white_level, float neutral_r, float neutral_g,
@@ -15341,7 +15933,7 @@ bool FrameRenderer::submitRaw(const void* raw, int w, int h, int row_stride_px,
   c.ccm = rc.ccm;
   c.p = &p;
   c.effective_rot = effective_rot;
-  c.rcd = rcd;
+  c.rcd = rcd || (m9NativeFlags() && demosaic == 0);
   // E4-3 颗粒：成片种子的内容指纹（u16 RAW ⇒ 字节数 = w·h·2）。用**原始 RAW** 而不是
   // 成片像素：RAW 是输入侧的不变量，重跑同一次拍摄必然得到同一指纹 ⇒ 导出可复现。
   c.grain_fp = grainFingerprint(raw, static_cast<size_t>(w) * h * 2);
@@ -15564,7 +16156,7 @@ void FrameRenderer::denoiseParams(float strength, const NoiseModel& model,
 
 // 成片链共享后半段（v0.9.0）：P0（raw 或 fused 输入）→ RCD/bilinear → P4 →
 // filmic → 输出读回 → raw.render 日志。submitRaw 与 submitRawBurst 共用。
-bool FrameRenderer::renderSpektrafilm(const ChainCtx& c, GLuint source,
+bool FrameRenderer::renderProfiledRaw(const ChainCtx& c, GLuint source,
                                      std::vector<uint8_t>* out_rgba) {
   using Clock = std::chrono::steady_clock;
   using namespace spektrafilm;
@@ -15574,18 +16166,23 @@ bool FrameRenderer::renderSpektrafilm(const ChainCtx& c, GLuint source,
   dbg_gainmap_ok_ = 0;
   gainmap_w_ = gainmap_h_ = 0;
   last_still_w999_ = 0.f;
+  const bool isDigital = std::lround(c.p->engine_slot) == kDigitalSlot;
   const auto stored = spektrafilm_profile_;
-  if (!stored || c.dst_w <= 0 || c.dst_h <= 0) {
-    Logger::instance().log(LogLevel::kError, "engine", "spektrafilm.unavailable", "{}");
+  const auto digitalStored = digital_profile_;
+  const std::string engine = isDigital ? "digital" : "spektrafilm";
+  if ((isDigital ? (!digitalStored || !digitalStored->profile) : !stored) || c.dst_w <= 0 || c.dst_h <= 0) {
+    Logger::instance().log(LogLevel::kError, "engine", engine + ".unavailable", "{}");
     return false;
   }
   try {
 #if defined(FILMKIT_VULKAN_STILL_PROBE)
-    vkprobe::warmScan();
+    if (!isDigital) vkprobe::warmScan();
 #endif
-    auto params = *stored;
-    params.pixelUm /= std::max(c.dst_w, c.dst_h);
-    params.captureExposureEv = c.p->exposure_ev;
+    const auto params = isDigital ? nullptr : std::make_unique<NegativeRenderParams>(*stored);
+    if (params) {
+      params->pixelUm /= std::max(c.dst_w, c.dst_h);
+      params->captureExposureEv = c.p->exposure_ev;
+    }
     const int w = c.dst_w, h = c.dst_h;
     // RAW reconstruction and every covariance-consuming denoiser have finished.
     // Keep the final scene texture for HDR, but not the dead FP32 maps
@@ -15642,13 +16239,14 @@ bool FrameRenderer::renderSpektrafilm(const ChainCtx& c, GLuint source,
     glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_INTERNAL_FORMAT, &format);
     ok = ok && glGetError() == GL_NO_ERROR && (format == GL_RGBA16F || format == GL_RGBA32F);
 #if defined(FILMKIT_VULKAN_HANATOS)
+    if (!isDigital) {
     const auto vkMode = hanatosVulkanMode();
     const bool tryShared = vkMode == HanatosVulkanMode::SharedImage || vkMode == HanatosVulkanMode::SharedImageSimd;
     if (ok && count >= 1024 * 1024 &&
-        (params.vulkanReadback || vkMode == HanatosVulkanMode::RawReadback || tryShared)) {
+        (params->vulkanReadback || vkMode == HanatosVulkanMode::RawReadback || tryShared)) {
       double gain = 1.0;
-      if (params.boost.ev == 0.0 &&
-          !prepareFilmExposureGain(params.exposureEv + params.captureExposureEv, params.boost, gain)) {
+      if (params->boost.ev == 0.0 &&
+          !prepareFilmExposureGain(params->exposureEv + params->captureExposureEv, params->boost, gain)) {
         return false;
       }
       const bool half = format == GL_RGBA16F;
@@ -15665,14 +16263,15 @@ bool FrameRenderer::renderSpektrafilm(const ChainCtx& c, GLuint source,
           }};
       const bool useShared = half && tryShared;
       const HanatosSharedSource sharedSource{w, h, vkMode == HanatosVulkanMode::SharedImageSimd};
-      const auto projected = projectHanatosVulkan({image.get(), count}, params.xyzFromRgb,
-          params.response, params.responseSide, gain, 8, useShared ? nullptr : &sourceReadback,
+      const auto projected = projectHanatosVulkan({image.get(), count}, params->xyzFromRgb,
+          params->response, params->responseSide, gain, 8, useShared ? nullptr : &sourceReadback,
           useShared ? &sharedSource : nullptr);
       hanatosPrepared = projected && *projected == count;
       if (hanatosPrepared) {
         const auto ms = std::chrono::duration<double, std::milli>(Clock::now() - projectionStart).count();
         hanatosInReadbackMs = ms - glReadMs;
       }
+    }
     }
 #endif
     if (!hanatosPrepared)
@@ -15746,7 +16345,7 @@ bool FrameRenderer::renderSpektrafilm(const ChainCtx& c, GLuint source,
     }
     }
     if (!ok) {
-      Logger::instance().log(LogLevel::kError, "engine", "spektrafilm.readback_failed",
+      Logger::instance().log(LogLevel::kError, "engine", engine + ".readback_failed",
                              "{\"format\":" + std::to_string(format) + "}");
       return false;
     }
@@ -15757,30 +16356,36 @@ bool FrameRenderer::renderSpektrafilm(const ChainCtx& c, GLuint source,
     const bool useSpectralLut = backend == SpectralBackend::AdvSimd && count >= 4 * 1024 * 1024;
     RenderTimings timing;
 #if defined(FILMKIT_VULKAN_STILL_PROBE)
-    vkprobe::ScanJob scanJob(c.ten_bit);
+    const auto scanJob = isDigital ? nullptr : std::make_unique<vkprobe::ScanJob>(c.ten_bit);
 #endif
+    if (isDigital) {
+      if (!digital::renderSrgb({image.get(), count}, w, h, *digitalStored, c.p->exposure_ev, 8)) return false;
+      grain_seed_ = grainSeedFrom(c.grain_fp, w, h);
+      if (!applyDigitalStyle({image.get(), count}, w, h, *c.p, c.ten_bit ? 1023.0f : 255.0f)) return false;
+    } else {
 #if defined(FILMKIT_VULKAN_HANATOS)
     const decltype(&renderNegativeSrgbFromHanatos) renderFilm =
         hanatosPrepared ? &renderNegativeSrgbFromHanatos
                         : static_cast<decltype(&renderNegativeSrgbFromHanatos)>(&renderNegativeSrgb);
-    if (!renderFilm(image, count, w, h, params, backend, {8, 8, 8, 8}, seed,
+    if (!renderFilm(image, count, w, h, *params, backend, {8, 8, 8, 8}, seed,
 #else
-    if (!renderNegativeSrgb(image, count, w, h, params, backend, {8, 8, 8, 8}, seed,
+    if (!renderNegativeSrgb(image, count, w, h, *params, backend, {8, 8, 8, 8}, seed,
 #endif
                             seed ^ 0x9e3779b97f4a7c15ULL, &timing, useSpectralLut)) return false;
+    }
     const auto renderEnd = Clock::now();
     bool packedOk = true;
 #if defined(FILMKIT_VULKAN_STILL_PROBE)
-    scanJob.close();
-    if (scanJob.hdrBase) {
-      out_rgba->swap(scanJob.bytes);
+    if (scanJob) scanJob->close();
+    if (scanJob && scanJob->hdrBase) {
+      out_rgba->swap(scanJob->bytes);
     } else
 #endif
     {
     out_rgba->resize(count * 4);
     // Match passOutput(flip_y=true): Bitmap row zero is the scene's top row.
-    // No second OETF,
-    // legacy rolloff, USM, grain, halation, LUT or display-AE redraw is applied.
+    // Digital user adjustments have already run in floating point; no second
+    // OETF, legacy tone mapper or display-AE redraw is applied here.
     packedOk = parallelPixels(static_cast<std::size_t>(h), 4, [&](auto begin, auto count) {
       for (std::size_t y = begin; y < begin + count; ++y) {
         const auto* src = image.get() + y * w;
@@ -15809,7 +16414,19 @@ bool FrameRenderer::renderSpektrafilm(const ChainCtx& c, GLuint source,
     // Exposure is already inside the sampled response, so source stays unscaled.
     const auto hdrStart = Clock::now();
     std::vector<Triplet> response(1024);
-    bool hdrOk = negativeNeutralResponse(params, backend, response, 4);
+    bool hdrOk = isDigital
+        ? digital::neutralResponse(*digitalStored, c.p->exposure_ev, response, 4)
+        : negativeNeutralResponse(*params, backend, response, 4);
+    if (hdrOk && isDigital && digitalStyleActive(*c.p)) {
+      // The HDR neutral curve includes the same global post controls. Spatial
+      // effects are measured in the actual quantized base by passGainmap; a
+      // gradient is not a spatially uniform neutral probe.
+      for (auto& rgb : response) for (auto& v : rgb)
+        v = v <= 0.0031308 ? 12.92*v : 1.055*std::pow(v, 1.0/2.4)-0.055;
+      hdrOk = applyDigitalStyle(response, 1024, 1, *c.p, -1.0f, true);
+      for (auto& rgb : response) for (auto& v : rgb)
+        v = v <= 0.04045 ? v/12.92 : std::pow((v+0.055)/1.055, 2.4);
+    }
     const auto hdrProbeEnd = Clock::now();
     GLuint baseTex = 0;
     GLint active = 0, texture = 0, draw = 0, read = 0, unpack = 0;
@@ -15850,9 +16467,9 @@ bool FrameRenderer::renderSpektrafilm(const ChainCtx& c, GLuint source,
       // Gainmap must see the exact quantized SDR base, including HEIC's existing
       // 10-to-8 conversion. Do not estimate it from the pre-quantized scan.
 #if defined(FILMKIT_VULKAN_STILL_PROBE)
-      if (scanJob.hdrBase) {
-        baseTex = scanJob.hdrBase;
-        scanJob.hdrBase = 0;
+      if (scanJob && scanJob->hdrBase) {
+        baseTex = scanJob->hdrBase;
+        scanJob->hdrBase = 0;
       } else
 #endif
       {
@@ -15900,18 +16517,50 @@ bool FrameRenderer::renderSpektrafilm(const ChainCtx& c, GLuint source,
     if (!hdrOk) gainmap_w_ = gainmap_h_ = 0;
     const auto hdrEnd = Clock::now();
     const auto elapsed = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
-    Logger::instance().log(hdrOk ? LogLevel::kInfo : LogLevel::kWarn, "engine", "spektrafilm.hdr_reference",
+    Logger::instance().log(hdrOk ? LogLevel::kInfo : LogLevel::kWarn, "engine", engine + ".hdr_reference",
         "{\"ok\":" + std::string(hdrOk ? "true" : "false") +
-        ",\"samples\":1024,\"join\":" + jnum(hdr_curve_extension_.join_input, 7) +
+        ",\"samples\":1024" +
+        (isDigital ? ",\"side\":" + std::to_string(digitalStored->profile->side) +
+            ",\"shaperScale\":" + std::to_string(digitalStored->profile->shaperScale) +
+            ",\"shaperMax\":" + std::to_string(digitalStored->profile->shaperMax) : "") +
+        ",\"exposureEv\":" + std::to_string(isDigital ? digitalStored->profile->exposureEv + c.p->exposure_ev : params->exposureEv + params->captureExposureEv) +
+        ",\"join\":" + jnum(hdr_curve_extension_.join_input, 7) +
         ",\"probeMs\":" + std::to_string(elapsed(hdrStart, hdrProbeEnd)) +
         ",\"gainmapMs\":" + std::to_string(elapsed(hdrProbeEnd, hdrEnd)) +
         ",\"ms\":" + std::to_string(elapsed(hdrStart, hdrEnd)) + "}");
     const auto branchEnd = Clock::now();
-    const char* path = params.directScan ? "positive_direct_scan" : "negative_print_scan";
+    if (isDigital) {
+      const auto& profile = *digitalStored->profile;
+      const auto& options = digitalStored->options;
+      Logger::instance().log(LogLevel::kInfo, "engine", "digital.render",
+          "{\"path\":\"" + std::string(profile.firmware ? "m9_firmware" :
+              profile.arriLogC4 ? "arri_logc4" : "digital_lut") +
+          "\",\"side\":" + std::to_string(profile.side) +
+          ",\"shaperScale\":" + std::to_string(profile.shaperScale) +
+          ",\"shaperMax\":" + std::to_string(profile.shaperMax) +
+          ",\"recipeExposureEv\":" + std::to_string(profile.exposureEv) +
+          ",\"captureExposureEv\":" + std::to_string(c.p->exposure_ev) +
+          ",\"m9Flags\":" + std::to_string(options.m9Flags) +
+          ",\"m9SharpeningLevel\":" + std::to_string(options.m9SharpeningLevel) +
+          ",\"sensorIso\":" + std::to_string(options.sensorIso) +
+          ",\"sharpRadius\":" + std::to_string(options.sharpRadius) +
+          ",\"sharpSigmaPx\":" + std::to_string(options.sharpRadius * std::max(w, h) / 4000.0) +
+          ",\"sharpAmount\":" + std::to_string(options.sharpAmount) +
+          ",\"w\":" + std::to_string(w) + ",\"h\":" + std::to_string(h) +
+          ",\"mfnr\":" + (c.mfnr_fused ? "true" : "false") +
+          ",\"bits\":" + (c.ten_bit ? "10" : "8") +
+          ",\"readMs\":" + std::to_string(elapsed(start, readEnd)) +
+          ",\"renderMs\":" + std::to_string(elapsed(readEnd, renderEnd)) +
+          ",\"rgbaMs\":" + std::to_string(elapsed(renderEnd, rgbaEnd)) +
+          ",\"hdrMs\":" + std::to_string(elapsed(hdrStart, hdrEnd)) +
+          ",\"branchMs\":" + std::to_string(elapsed(start, branchEnd)) + "}");
+      return true;
+    }
+    const char* path = params->directScan ? "positive_direct_scan" : "negative_print_scan";
     Logger::instance().log(LogLevel::kInfo, "engine", "spektrafilm.render",
         "{\"path\":\"" + std::string(path) + "\"" +
-        ",\"directScan\":" + std::string(params.directScan ? "true" : "false") +
-        ",\"grain\":" + (params.grain.active ? "true" : "false") + ",\"w\":" + std::to_string(w) +
+        ",\"directScan\":" + std::string(params->directScan ? "true" : "false") +
+        ",\"grain\":" + (params->grain.active ? "true" : "false") + ",\"w\":" + std::to_string(w) +
         ",\"h\":" + std::to_string(h) + ",\"mfnr\":" + (c.mfnr_fused ? "true" : "false") +
         ",\"bits\":" + (c.ten_bit ? "10" : "8") + ",\"backend\":\"" +
         (backend == SpectralBackend::AdvSimd ? "neon-fp64" : "scalar-fp64") + "\"" +
@@ -15944,14 +16593,14 @@ bool FrameRenderer::renderSpektrafilm(const ChainCtx& c, GLuint source,
         ",\"hdrGainmapMs\":" + std::to_string(elapsed(hdrProbeEnd, hdrEnd)) +
         ",\"hdrMs\":" + std::to_string(elapsed(hdrStart, hdrEnd)) +
         ",\"branchMs\":" + std::to_string(elapsed(start, branchEnd)) +
-        ",\"exposureEv\":" + std::to_string(params.exposureEv + params.captureExposureEv) +
-        ",\"captureExposureEv\":" + std::to_string(params.captureExposureEv) +
-        ",\"recipeExposureEv\":" + std::to_string(params.exposureEv) +
-        ",\"pixelUm\":" + std::to_string(params.pixelUm) + "}");
+        ",\"exposureEv\":" + std::to_string(params->exposureEv + params->captureExposureEv) +
+        ",\"captureExposureEv\":" + std::to_string(params->captureExposureEv) +
+        ",\"recipeExposureEv\":" + std::to_string(params->exposureEv) +
+        ",\"pixelUm\":" + std::to_string(params->pixelUm) + "}");
     return true;
   } catch (const std::exception& e) {
     out_rgba->clear();
-    Logger::instance().log(LogLevel::kError, "engine", "spektrafilm.render_failed",
+    Logger::instance().log(LogLevel::kError, "engine", engine + ".render_failed",
                            "{\"error\":\"" + jsonEscape(e.what()) + "\"}");
     return false;
   }
@@ -15965,8 +16614,10 @@ void FrameRenderer::finishStillChain(const ChainCtx& c,
   dbg_cs_on_ = dbg_cm_on_ = 0;
   dbg_cs_k_ = c.p->color_smooth;
   dbg_cs_ok_ = prog_cs_ != 0 ? 1 : 0;
+  const bool digitalStill = std::lround(c.p->engine_slot) == kDigitalSlot;
   const bool spectralStill = std::lround(c.p->engine_slot) == kSpektrafilmSlot;
-  const bool sync_stage_timing = !spectralStill && g_still_stage_timing_sync.load(std::memory_order_relaxed);
+  const bool profiledStill = spectralStill || digitalStill;
+  const bool sync_stage_timing = !profiledStill && g_still_stage_timing_sync.load(std::memory_order_relaxed);
   auto stageGl = [&](const char* stage) {
     GLenum error = glGetError();
     if (error != GL_NO_ERROR) Logger::instance().log(LogLevel::kError,"engine","still.stage_gl_error",
@@ -15987,7 +16638,7 @@ void FrameRenderer::finishStillChain(const ChainCtx& c,
   float dir_ms = 0.0f, g_ms = 0.0f, ccm_ms = 0.0f, dn_ms = 0.0f;
   // 0.13.5：RCD 三段拆分（preMs = HR+P0 到 P1 提交前；dirGpuMs/gGpuMs = GPU query）
   float pre_ms = 0.0f, dir_gpu_ms = 0.0f, g_gpu_ms = 0.0f, p0_ms = 0.0f;
-  DiagFrameScope diag_frame(spectralStill);  // Also closes diagnostics on early failure.
+  DiagFrameScope diag_frame(profiledStill);  // Also closes diagnostics on early failure.
   edge_dump_token_.clear();
   { const std::string d = Logger::instance().dir(); const std::string s = d.empty() ? std::string() : d + "/edge_dump.enable"; FILE* f = s.empty() ? nullptr : std::fopen(s.c_str(), "rb"); if (f) { std::fclose(f); edge_dump_token_ = std::to_string(static_cast<long long>(std::chrono::duration_cast<std::chrono::microseconds>(t1.time_since_epoch()).count())); std::remove(s.c_str()); } }
   // AMaZE 诊断帧首清零（passCaCorrect 里的清零已删除，见那里的注释）
@@ -16142,7 +16793,7 @@ void FrameRenderer::finishStillChain(const ChainCtx& c,
       p0_pre = fused_src;
       p0_pre_mono = 1;
     } else if (hr_on) {
-      passRawDenoise(w, h, c.cfa, c.black_phase, c.white_level, c.gains, kNoDn);
+      passRawDenoise(w, h, c.cfa, c.black_phase, c.white_level, c.gains, kNoDn, false);
       p0_pre = tex_mos_;
       p0_pre_mono = 0;
     }
@@ -16276,13 +16927,19 @@ void FrameRenderer::finishStillChain(const ChainCtx& c,
     p0_ms = std::chrono::duration<float, std::milli>(
                 std::chrono::steady_clock::now() - t_p0).count();
     // ── 0.12.147：AMaZE 与 RCD 二选一（前链共用，见块首注释）────────────────
+    const bool m9Spatial = m9NativeFlags() & (digital::M9Sharpening | digital::M9HighlightClipping);
     if (c.amaze) {
       const auto a0 = std::chrono::steady_clock::now();
       if (!runAmazeFromMosaic(c)) {
         Logger::instance().log(LogLevel::kError, "engine", "amaze.failed", "{}");
         return;  // 照片优先红线：失败不出图（调用方按 ok=false 处理）
       }
-      passAmazeUp(dst_w, dst_h, c.effective_rot);
+      if (m9Spatial) {
+        if (!passM9Reconstruct(w, h, c.cfa, c.white_level, c.black_phase, dst_w, dst_h,
+                               c.effective_rot, tex_amaze_, fbo_work_, false)) return;
+      } else {
+        passAmazeUp(dst_w, dst_h, c.effective_rot);
+      }
       if (sync_stage_timing) glFinish();
       dbg_amaze_ms_ = std::chrono::duration<float, std::milli>(
                           std::chrono::steady_clock::now() - a0).count();
@@ -16310,7 +16967,7 @@ void FrameRenderer::finishStillChain(const ChainCtx& c,
     bool vkRcd = false;
 #if defined(FILMKIT_VULKAN_STILL_PROBE)
     vkprobe::RcdOutput rcdOutput;
-    if (still_ctx_ && vkprobe::mode("FILMKIT_VK_RCD")) {
+    if (!m9NativeFlags() && still_ctx_ && vkprobe::mode("FILMKIT_VK_RCD")) {
       vkRcd = vkprobe::rcd(hr_src_override_ ? hr_src_override_ : tex_mos_,
                           fbo_dir_, fbo_g_, w, h, cfaLutOf(c.cfa), p.rcd_g_orig, rcdOutput);
       if (vkRcd) {
@@ -16368,7 +17025,10 @@ void FrameRenderer::finishStillChain(const ChainCtx& c,
 #endif
     dbg_rcd_split_ = 0;
     dbg_rcd_a_ms_ = dbg_rcd_b_ms_ = 0.f;
-    if (p.rcd_p3_split > 0.5f) {
+    if (m9Spatial) {
+      if (!passM9Reconstruct(w, h, c.cfa, c.white_level, c.black_phase, dst_w, dst_h,
+                             c.effective_rot, tex_g_, fbo_work_, false)) return;
+    } else if (p.rcd_p3_split > 0.5f) {
       passRcdChromaA(w, h, c.cfa, c.black_phase, c.white_level, c.gains, true,
                      p.rcd_cdfix);
       if (sync_stage_timing) glFinish();
@@ -16478,7 +17138,7 @@ void FrameRenderer::finishStillChain(const ChainCtx& c,
         // ⇒ 全套保存/恢复。
         static const NoiseCoef kNoDnSide{};
         passRawDenoise(w, h, c.cfa, c.black_phase, c.white_level, c.gains,
-                       kNoDnSide);
+                       kNoDnSide, false);
         GLuint side_hl = 0;
         int sv_ok = dbg_hl_ok_, sv_pre = dbg_hl_pre_, sv_grecon = dbg_hl_grecon_,
             sv_rbrecon = dbg_hl_rbrecon_, sv_stat_src = 0;
@@ -16560,7 +17220,12 @@ void FrameRenderer::finishStillChain(const ChainCtx& c,
           const auto sa0 = std::chrono::steady_clock::now();
           side_amaze_ok = runAmazeFromMosaic(c);
           if (side_amaze_ok) {
-            passAmazeUp(dst_w, dst_h, c.effective_rot);
+            if (m9Spatial) {
+              if (!passM9Reconstruct(w, h, c.cfa, c.white_level, c.black_phase, dst_w, dst_h,
+                                     c.effective_rot, tex_amaze_, fbo_work_, false)) return;
+            } else {
+              passAmazeUp(dst_w, dst_h, c.effective_rot);
+            }
             if (sync_stage_timing) glFinish();
             // 累加进 amazeMs：日志里的 amazeMs 是**所有帧**（主帧 + 侧帧的
             // 读回/CPU/上传）之和，评估总成本必须看它。
@@ -16576,7 +17241,10 @@ void FrameRenderer::finishStillChain(const ChainCtx& c,
           passRcdDir(w, h, c.cfa, c.black_phase, c.white_level, c.gains, true);
           passRcdG(w, h, c.cfa, c.black_phase, c.white_level, c.gains, true,
                    p.rcd_g_orig);
-          if (p.rcd_p3_split > 0.5f) {
+          if (m9Spatial) {
+            if (!passM9Reconstruct(w, h, c.cfa, c.white_level, c.black_phase, dst_w, dst_h,
+                                   c.effective_rot, tex_g_, fbo_work_, false)) return;
+          } else if (p.rcd_p3_split > 0.5f) {
             passRcdChromaA(w, h, c.cfa, c.black_phase, c.white_level, c.gains,
                            true, p.rcd_cdfix);
             passRcdChromaB(dst_w, dst_h, c.effective_rot, c.cfa, c.gains);
@@ -16801,16 +17469,16 @@ void FrameRenderer::finishStillChain(const ChainCtx& c,
       : (pc3d_replace ? (df_ok ? tex_df_ : tex_pc3d_)   // [54]=1：PC3D →(defringe)→ film
                       : ((c.dn && mst_ok) ? tex_scene_
                           : (c.dn ? (df_ok ? tex_df_ : tex_dn_) : tex_scene_)));
-  if (spectralStill) {
+  if (profiledStill) {
     // Shared complete RAW front chain, then the original spectral stage order.
     // Legacy TEQ/Filmic/output sharpening are not part of this recipe.
     const auto frontEnd = std::chrono::steady_clock::now();
-    still_chain_ok_ = renderSpektrafilm(c, film_src, out_rgba);
+    still_chain_ok_ = renderProfiledRaw(c, film_src, out_rgba);
     diag_frame.finish();
     const auto end = std::chrono::steady_clock::now();
     const auto elapsed = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
     Logger::instance().log(still_chain_ok_ ? LogLevel::kInfo : LogLevel::kError,
-        "engine", "raw.render", "{\"engine\":\"spektrafilm\",\"ok\":" +
+        "engine", "raw.render", "{\"engine\":\"" + std::string(digitalStill ? "digital" : "spektrafilm") + "\",\"ok\":" +
         std::string(still_chain_ok_ ? "true" : "false") +
         ",\"mfnr\":" + (c.mfnr_fused ? "true" : "false") +
         ",\"frontSubmitMs\":" + std::to_string(elapsed(t1, frontEnd)) +
@@ -18899,7 +19567,14 @@ void FrameRenderer::passRawDenoiseFused(int w, int h, int cfa,
                                         const GLuint* off_tex, bool subpixel,
                                         GLuint fused_tex, bool allow_ts,
                                         bool wclamp) {
-  glBindFramebuffer(GL_FRAMEBUFFER, fbo_mos_);
+  const bool useScratch = m9NativeFlags() && fused_tex == tex_mos_;
+  const auto finish = [&] {
+    if (useScratch) {
+      std::swap(tex_mos_, tex_rcd_a_);
+      std::swap(fbo_mos_, fbo_rcd_a_);
+    }
+  };
+  glBindFramebuffer(GL_FRAMEBUFFER, useScratch ? fbo_rcd_a_ : fbo_mos_);
   glViewport(0, 0, w, h);
   // D-2（v0.10.58）：时域 × 空间联合（4 帧各取 3×3 同相位邻域 = 36 独立样本）。
   // 缺任一输入（无位移场/无原始帧）则回落到旧的"融合后 9 样本"路径。
@@ -18908,6 +19583,7 @@ void FrameRenderer::passRawDenoiseFused(int w, int h, int cfa,
   const GLuint* offs = off_tex != nullptr ? off_tex : tex_off_;
   if (allow_ts && prog_raw_dn_ts_ && offs[2] != 0 && tex_mfnr_[2] != 0) {
     glUseProgram(prog_raw_dn_ts_);
+    setM9BalanceUniforms(prog_raw_dn_ts_, black_phase, static_cast<int>(white_level), gains, true);
     const GLuint raws[4] = {raw_tex_, tex_mfnr_[0], tex_mfnr_[1], tex_mfnr_[2]};
     for (int i = 0; i < 4; ++i) {
       glActiveTexture(GL_TEXTURE0 + i);
@@ -18962,6 +19638,10 @@ void FrameRenderer::passRawDenoiseFused(int w, int h, int cfa,
     return;
   }
   glUseProgram(prog_raw_dn_fused_);
+  setM9BalanceUniforms(prog_raw_dn_fused_, black_phase, static_cast<int>(white_level), gains, true);
+  glUniform3fv(glGetUniformLocation(prog_raw_dn_fused_, "uGain"), 1, gains);
+  glUniform1i(glGetUniformLocation(prog_raw_dn_fused_, "uM9SourceChannels"),
+              m9NativeFlags() && fused_tex == tex_mos_ ? 1 : 0);
   const bool measuredNoise = highlight_merge_ready_ && tex_highlight_noise_ != 0 && nc.k_p0 > 0.f;
   glActiveTexture(GL_TEXTURE7);
   glBindTexture(GL_TEXTURE_2D, measuredNoise ? tex_highlight_noise_ : tex_fused_);
@@ -18994,6 +19674,7 @@ void FrameRenderer::passRawDenoiseFused(int w, int h, int cfa,
   dbg_p0s_ = 9;                                      // 旧路径：融合后 9 空间样本
   dbg_p0w_ = -1.f;                                   // 旧路径无 wsum 诊断
   drawStriped();
+  finish();
 }
 
 // ── NN 降噪 pass（v0.10.102）：PMRID TFLite 接拍照链 ──────────────────────
@@ -20661,7 +21342,7 @@ bool FrameRenderer::submitRawBurst(const void* const* frames, int count,
   c.ccm = rc.ccm;
   c.p = &p_burst;
   c.effective_rot = effective_rot;
-  c.rcd = rcd;
+  c.rcd = rcd || (m9NativeFlags() && demosaic == 0);
   // E4-3 颗粒：内容指纹取**参考帧 frames[0]**（u16 RAW ⇒ 字节数 = w·h·2）—— 与
   // 单帧路径同口径（同一场拍摄的单帧档与 burst 档得到不同图案是预期的：输入不同）。
   c.grain_fp = grainFingerprint(frames[0], static_cast<size_t>(w) * h * 2);
@@ -20884,6 +21565,7 @@ void FrameRenderer::bindLut(GLint loc_tex, GLint loc_on, GLint loc_strength,
 // 实时直方图（M3）：tex_work_（胶片输出）→ 显示域亮度 → 256×96 RGBA8 → 读回统计。
 // 必须在渲染线程、有当前 context 时调用；尚未渲染过预览帧（tex_work_ 为空）返回 false。
 bool FrameRenderer::histogram(int* out, int n) {
+  if (viewfinder_active_) return histogramFrom(viewfinder_color_, out, n, true, 0, 2);
   return histogramFrom(tex_work_, out, n);
 }
 
@@ -20911,8 +21593,8 @@ void FrameRenderer::renderLuma(GLuint src, GLuint fbo, int w, int h,
     glUniform1i(u_hist_.tex, 0);
     // v0.7.3：0 = luma（UI 直方图）；1 = max 通道（filmic 自动 EV 判据）
     glUniform1f(u_hist_.stat_ch, stat_ch > 0 ? 1.0f : 0.0f);
-    // v0.10.27：0 = 显示域 sRGB 编码（UI 直方图）；1 = 对数域（自动 EV 判据，见 kFsHist）
-    glUniform1f(u_hist_.stat_mode, stat_mode > 0 ? 1.0f : 0.0f);
+    // 0: encode display sRGB, 1: scene log, 2: already encoded display sRGB.
+    glUniform1f(u_hist_.stat_mode, static_cast<float>(stat_mode));
     bindLut(u_hist_.lut, u_hist_.lut_on, u_hist_.lut_strength, u_hist_.lut_dmin,
             u_hist_.lut_dinv, u_hist_.lut_size, lut_strength);
   }
@@ -20925,7 +21607,7 @@ void FrameRenderer::renderLuma(GLuint src, GLuint fbo, int w, int h,
 bool FrameRenderer::histogramFrom(GLuint src, int* out, int n, bool bypass_lut,
                                  int stat_ch, int stat_mode, float center_frac,
                                  double* weighted_out, float* bright_xy) {
-  if (out == nullptr || n < 2 || src == 0 || scene_w_ <= 0) return false;
+  if (out == nullptr || n < 2 || src == 0 || (scene_w_ <= 0 && stat_mode != 2)) return false;
   // v0.10.28：256×96 → 512×288。24K 采样点上 P99.99 = 前 2.5 名、max 采样对
   // 0.001% 级的小面积高光（水壶镜面/白壶身）几乎必然 miss——真机 162012 实证：
   // 渲染域最亮 1.02（LSC 1.2× 抬升后刚好过数据白点）但统计 w999 只见 2.05，
@@ -22443,11 +23125,111 @@ GLuint FrameRenderer::runGlow(int w, int h, GLuint src_tex, const FilmParams& p,
   return tex_halo_tmp_;
 }
 
+// Store the styled display RGB and a centred particle residual at full
+// output resolution. Both camera paths and the editor use the same passes.
+void FrameRenderer::beginGrain(int w, int h) {
+  glGetIntegerv(GL_FRAMEBUFFER_BINDING, &grain_target_);
+  if (!prog_grain_particles_) {
+    const auto compile = [&](const char* body) {
+      const std::string source = std::string(grain::kGrainShaderPreamble) + body;
+      const GLuint shader = compileShader(GL_FRAGMENT_SHADER, source.c_str());
+      if (!shader) return GLuint{0};
+      const GLuint program = linkProgram(vs_plain_, shader);
+      glDeleteShader(shader);
+      return program;
+    };
+    const GLuint particles = compile(grain::kGrainParticleShader);
+    const GLuint blend = compile(grain::kGrainBlendShader);
+    if (!particles || !blend) {
+      glDeleteProgram(particles);
+      glDeleteProgram(blend);
+      throw std::runtime_error("Grain shaders failed");
+    }
+    prog_grain_particles_ = particles;
+    prog_grain_blend_ = blend;
+  }
+  if (grain_width_ != w || grain_height_ != h || !tex_grain_input_ || !tex_grain_density_) {
+    grain_width_ = grain_height_ = 0;
+    makeTex(&tex_grain_input_, &fbo_grain_input_, GL_RGBA32F, w, h);
+    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+      throw std::runtime_error("Grain input framebuffer failed");
+    makeTex(&tex_grain_density_, &fbo_grain_density_, GL_RGBA32F, w, h);
+    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+      throw std::runtime_error("Grain residual framebuffer failed");
+    grain_width_ = w;
+    grain_height_ = h;
+  }
+  glBindFramebuffer(GL_FRAMEBUFFER, fbo_grain_input_);
+}
+
+void FrameRenderer::finishGrain(int w, int h, const FilmParams& p, float outMax, float zebra) {
+  // Use the same density response in every output. Grain coarseness controls
+  // Gaussian dye cloud size independently from modulation and blend strength.
+  const float iso = std::clamp(p.grain_size, 20.f, 6400.f);
+  const float coarseness = std::clamp(std::sqrt(iso / 400.f), .25f, 4.f);
+  const float scale = std::min(w, h) / 3072.f;
+  const float sigma = std::clamp(.72f * std::sqrt(coarseness * scale), .48f, .95f);
+  const float population = std::clamp(5.5f / coarseness, 2.f, 7.f);
+  std::array<float, 3> gaussian{1.f, std::exp(-.5f / (sigma * sigma)), std::exp(-2.f / (sigma * sigma))};
+  const float normalizer = gaussian[0] + 2.f * (gaussian[1] + gaussian[2]);
+  for (auto& weight : gaussian) weight /= normalizer;
+
+  glBindFramebuffer(GL_FRAMEBUFFER, fbo_grain_density_);
+  glViewport(0, 0, w, h);
+  glUseProgram(prog_grain_particles_);
+  glActiveTexture(GL_TEXTURE0);
+  glBindTexture(GL_TEXTURE_2D, tex_grain_input_);
+  glUniform1i(glGetUniformLocation(prog_grain_particles_, "uTex"), 0);
+  glUniform1f(glGetUniformLocation(prog_grain_particles_, "uPopulation"), population);
+  glUniform1ui(glGetUniformLocation(prog_grain_particles_, "uSeed"),
+               static_cast<unsigned>(grain_seed_ * 65536.f));
+  glDrawArrays(GL_TRIANGLES, 0, 3);
+
+  glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(grain_target_));
+  glUseProgram(prog_grain_blend_);
+  glActiveTexture(GL_TEXTURE4);
+  glBindTexture(GL_TEXTURE_2D, tex_grain_density_);
+  glActiveTexture(GL_TEXTURE0);
+  const auto loc = [&](const char* name) { return glGetUniformLocation(prog_grain_blend_, name); };
+  glUniform1i(loc("uTex"), 0);
+  glUniform1i(loc("uDensity"), 4);
+  glUniform2f(loc("uSize"), static_cast<float>(w), static_cast<float>(h));
+  glUniform1fv(loc("uGaussian[0]"), gaussian.size(), gaussian.data());
+  glUniform1f(loc("uAmount"), std::clamp(p.grain_amount, 0.f, 100.f));
+  glUniform1f(loc("uMidtone"), std::clamp(p.grain_midtone_bias, 0.f, 100.f));
+  glUniform1f(loc("uPivot"), std::clamp(p.grain_pivot, 0.f, 1.f));
+  glUniform1f(loc("uOutMax"), outMax);
+  glUniform1f(loc("uZebra"), zebra);
+  glDrawArrays(GL_TRIANGLES, 0, 3);
+}
+
 // E1-3 编辑器通路：显示域输入（still_tex_）→ LUT/颗粒/dither → fbo_cap_（RGBA8）。
 // 与 passOutput 的区别见 kFsStyle 注释：不重跑滚降/锐化/OETF，无翻转、无斑马纹。
 // 颗粒种子固定为 0（submitDisplay 置）⇒ 同一输入 + 同一参数 ⇒ 输出可复现（报告 R3）。
+static void bindVignette(int w, int h, const FilmParams& p, GLint scale, GLint radius,
+                         GLint falloffWidth, GLint falloff, GLint brightness) {
+  const float longest = static_cast<float>(std::max(w, h));
+  const float sx = w / longest, sy = h / longest;
+  const float corner = std::hypot(sx, sy);
+  const float radiusPercent = std::clamp(p.vignette_radius, 0.f, 200.f);
+  // Map the full saved control range inside the frame. Even at 200%, at
+  // least the outer third of the centre-to-corner distance remains available.
+  const float start = corner * radiusPercent / (100.f + radiusPercent);
+  glUniform2f(scale, sx, sy);
+  glUniform1f(radius, start);
+  glUniform1f(falloffWidth, corner - start);
+  glUniform1f(falloff, std::clamp(p.vignette_feather, 0.f, 200.f) / 200.f);
+  const float strength = std::clamp(-p.vignette_strength, 0.f, 1.f);
+  // Keep the lighter settings usable and give the upper range a visible effect.
+  glUniform1f(brightness, -strength * (2.f + 3.f * strength));
+}
+
 void FrameRenderer::passStyle(int w, int h, const float crop_uv[4],
-                              int crop_rot, const FilmParams& p) {
+                              int crop_rot, const FilmParams& p, GLuint source, GLuint target,
+                              int source_w, int source_h, float out_max) {
+  const GLuint input = source ? source : edit_tex_;
+  const int input_w = source ? source_w : edit_w_;
+  const int input_h = source ? source_h : edit_h_;
   // ── E4-5 halation（光晕）：**在 passStyle 之前**跑金字塔 ────────────────────
   // kFsStyle 是单 pass，装不下 5 级金字塔 ⇒ 金字塔独立成 pass 链，其"加法"落在
   // kFsStyle 的 **LUT 之前**，与拍照链路（kFsFilm 后 / kFsOut 的 OETF 与 LUT 前）
@@ -22456,10 +23238,10 @@ void FrameRenderer::passStyle(int w, int h, const float crop_uv[4],
   // ⚠ 尺寸用 edit_w_/edit_h_（**输入位图**尺寸），**不是**本函数的 w/h（= 裁剪后
   //   输出尺寸）：halo 是片基上的固定物理尺寸，必须按原画幅归一化（规格 §3.2.5）。
   //   裁剪只是取景，halo 坐标系不跟着放大 —— 这正是"按原画幅而非输出画幅"的实现。
-  GLuint style_src = edit_tex_;
+  GLuint style_src = input;
   GLuint glow_src = 0;
-  if (p.halation_strength > 0.0f && edit_w_ > 0 && edit_h_ > 0) {
-    style_src = runHalation(edit_w_, edit_h_, edit_tex_, p, /*decode_in=*/true);
+  if (p.halation_strength > 0.0f && input_w > 0 && input_h > 0) {
+    style_src = runHalation(input_w, input_h, input, p, /*decode_in=*/true);
   }
   // ── SG-1 柔光（soft glow）：与 halation **共用金字塔**，必须排在它之后 ────────
   // ① 顺序：柔光图占用 tex_halo_tmp_（halation 横向模糊的中间量）⇒ 先柔光后 halation
@@ -22469,12 +23251,14 @@ void FrameRenderer::passStyle(int w, int h, const float crop_uv[4],
   //    规格 §1 的判据要求"关掉任一项另一项仍在"且**可分辨**。
   // ③ 尺寸同 halation = edit_w_/edit_h_（原画幅）：柔光半径按短边归一化 ⇒ 与裁剪
   //    无关（裁剪只是取景，kFsStyle 内用 cropUV 采样柔光图）。
-  if (p.glow_strength > 0.0f && edit_w_ > 0 && edit_h_ > 0) {
-    glow_src = runGlow(edit_w_, edit_h_, edit_tex_, p, /*decode_in=*/true);
+  if (p.glow_strength > 0.0f && input_w > 0 && input_h > 0) {
+    glow_src = runGlow(input_w, input_h, input, p, /*decode_in=*/true);
   }
-  glBindFramebuffer(GL_FRAMEBUFFER, fbo_cap_);
+  glBindFramebuffer(GL_FRAMEBUFFER, source ? target : fbo_cap_);
+  if (p.grain_amount > 0.f) beginGrain(w, h);
   glViewport(0, 0, w, h);
   glUseProgram(prog_style_);
+  glUniform1f(u_style_.out_max, p.grain_amount > 0.f ? -1.f : out_max);
   glActiveTexture(GL_TEXTURE0);
   glBindTexture(GL_TEXTURE_2D, style_src);  // E1-5：编辑器自己的 RGBA8 输入纹理
   glUniform1i(u_style_.tex, 0);
@@ -22486,22 +23270,7 @@ void FrameRenderer::passStyle(int w, int h, const float crop_uv[4],
   glBindTexture(GL_TEXTURE_2D, glow_src != 0 ? glow_src : style_src);
   glUniform1i(u_style_.glow, 3);
   glActiveTexture(GL_TEXTURE0);
-  // ── E4-3 颗粒：CPU 侧算好尺度常数（shader 内不做 W/H 除法与 clamp）────────
-  // 短边归一化（ADR-11）：噪声坐标 = 像素/短边 ⇒ 预览（降采样）与导出（全分辨率）的
-  // 颗粒相对空间频率一致，与像素数无关。zoom 越大 ⇒ 频率越低 ⇒ 颗粒越粗。
-  // seed：预览/编辑器恒 0（图案稳定不闪）；成片由输出尺寸 + 输入内容指纹派生
-  //（同一张可复现、不同张不同 —— 验收判据 6）。
-  glUniform1f(u_style_.grain_amount, p.grain_amount);
-  glUniform1f(u_style_.grain_seed, grain_seed_);
-  glUniform1f(u_style_.grain_zoom, grain::grainZoom(p.grain_size));
-  glUniform1f(u_style_.grain_norm, 1.0f / static_cast<float>(std::min(w, h)));
-  // 相纸响应 LUT（[60]/[61] 变化才重算；**关闭态也绑** —— Mali 对未绑定的 sampler
-  // 会预测执行采样，与 bindLut 注释里的同型事故）。纹理单元 2（0 = 输入帧，1 = 3D LUT）。
-  ensureGrainLut(std::clamp(p.grain_midtone_bias, 0.0f, 100.0f),
-                 std::clamp(p.grain_pivot, 0.0f, 1.0f));
-  glActiveTexture(GL_TEXTURE2);
-  glBindTexture(GL_TEXTURE_2D, tex_grain_lut_);
-  glUniform1i(u_style_.grain_lut, 2);
+
   // ── E2-12 裁剪 + 90° 步进旋转（ADR-16；几何变换，不占 FilmParams 槽位）──────
   // nullptr = 全幅：origin=(0,0)、size=(1,1)、rot=0 ⇒ shader 内 cropUV 恒等
   //（`0.0 + o × 1.0` 在 IEEE 下逐位精确）⇒ 不裁剪时输出与改动前逐位一致（零回归）。
@@ -22651,16 +23420,8 @@ void FrameRenderer::passStyle(int w, int h, const float crop_uv[4],
   // E4-2 暗角（vignette）：域常数在 CPU 侧算好（shader 内不做 W/H 除法）。
   // pv 尺度 = (W,H)/max(W,H)；fscale 的 100/min(W,H) 下限 = darktable 同款抗锯齿
   // 保护（feather=0 ⇒ 不产生硬边）。[66] ≥ 0 ⇒ uVigBrightness = 0 ⇒ shader 整段跳过。
-  const float vig_max = static_cast<float>(std::max(w, h));
-  const float vig_min = static_cast<float>(std::min(w, h));
-  glUniform2f(u_style_.vig_scale, static_cast<float>(w) / vig_max,
-              static_cast<float>(h) / vig_max);
-  glUniform1f(u_style_.vig_dscale,
-              std::clamp(p.vignette_radius, 0.0f, 200.0f) / 100.0f);
-  glUniform1f(u_style_.vig_fscale,
-              std::max(p.vignette_feather, 100.0f / vig_min) / 100.0f);
-  glUniform1f(u_style_.vig_brightness,
-              std::clamp(p.vignette_strength, -1.0f, 0.0f));
+  bindVignette(w, h, p, u_style_.vig_scale, u_style_.vig_dscale, u_style_.vig_fscale,
+               u_style_.vig_falloff, u_style_.vig_brightness);
   // ── U-1 [23][24] 分离色调 + [25] 单色（display 域；与 passFilm 同式）──────────
   // 门控在 shader 内（三槽全默认 ⇒ 整段跳过）；这里照 passFilm 的裸值下发，
   // 不做 clamp —— kFsFilm 也读同一对槽位的原值，两侧口径必须一致。
@@ -22673,6 +23434,7 @@ void FrameRenderer::passStyle(int w, int h, const float crop_uv[4],
   bindLut(u_style_.lut, u_style_.lut_on, u_style_.lut_strength, u_style_.lut_dmin,
           u_style_.lut_dinv, u_style_.lut_size, p.lut_strength);
   glDrawArrays(GL_TRIANGLES, 0, 3);
+  if (p.grain_amount > 0.f) finishGrain(w, h, p, out_max, 0.f);
 }
 
 void FrameRenderer::passOutput(int w, int h, const FilmParams& p, bool flip_y,
@@ -22709,6 +23471,7 @@ void FrameRenderer::passOutput(int w, int h, const FilmParams& p, bool flip_y,
     glow_src = runGlow(w, h, tex_work_, p, /*decode_in=*/false);
     glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(prev_fbo));
   }
+  if (p.grain_amount > 0.f) beginGrain(w, h);
   glViewport(0, 0, w, h);
   glUseProgram(prog_out_);
   glActiveTexture(GL_TEXTURE0);
@@ -22723,46 +23486,23 @@ void FrameRenderer::passOutput(int w, int h, const FilmParams& p, bool flip_y,
   glActiveTexture(GL_TEXTURE0);
   glUniform2f(u_out_.px, 1.0f / static_cast<float>(w),
               1.0f / static_cast<float>(h));
-  // ── E4-3 颗粒：CPU 侧算好尺度常数（shader 内不做 W/H 除法与 clamp）────────
-  // 短边归一化（ADR-11）：噪声坐标 = 像素/短边 ⇒ 预览（降采样）与导出（全分辨率）的
-  // 颗粒相对空间频率一致，与像素数无关。zoom 越大 ⇒ 频率越低 ⇒ 颗粒越粗。
-  // seed：预览/编辑器恒 0（图案稳定不闪）；成片由输出尺寸 + 输入内容指纹派生
-  //（同一张可复现、不同张不同 —— 验收判据 6）。
-  glUniform1f(u_out_.grain_amount, p.grain_amount);
-  glUniform1f(u_out_.grain_seed, grain_seed_);
-  glUniform1f(u_out_.grain_zoom, grain::grainZoom(p.grain_size));
-  glUniform1f(u_out_.grain_norm, 1.0f / static_cast<float>(std::min(w, h)));
-  // 相纸响应 LUT（[60]/[61] 变化才重算；**关闭态也绑** —— Mali 对未绑定的 sampler
-  // 会预测执行采样，与 bindLut 注释里的同型事故）。纹理单元 2（0 = 输入帧，1 = 3D LUT）。
-  ensureGrainLut(std::clamp(p.grain_midtone_bias, 0.0f, 100.0f),
-                 std::clamp(p.grain_pivot, 0.0f, 1.0f));
-  glActiveTexture(GL_TEXTURE2);
-  glBindTexture(GL_TEXTURE_2D, tex_grain_lut_);
-  glUniform1i(u_out_.grain_lut, 2);
+
   glUniform1f(u_out_.flip_y, flip_y ? 1.0f : 0.0f);
   // 斑马纹只走预览：成片路径一律 0（提示不进成片）
-  glUniform1f(u_out_.zebra, zebra ? p.zebra_thr : 0.0f);
+  glUniform1f(u_out_.zebra, zebra && p.grain_amount <= 0.f ? p.zebra_thr : 0.0f);
   // ── 卡 H2：dither 除数 = **交付档上限**（OutputBitDepth.h 的 outputMaxOf）────────
   // 8bit JPEG 链 = 255.0（并与 shader 兜底同值 ⇒ 逐位同改动前）；10bit HEIF = 1023.0
   //（dither 幅度随位深重标：设计 §2.5 / §4.4）。**必须显式下发**：若依赖 shader 兜底，
   // 10bit 就会用 8bit 幅度抖动 ⇒ 有效精度掉回 ~8.6bit（静默降位）。
-  glUniform1f(u_out_.out_max, out_max);
+  glUniform1f(u_out_.out_max, p.grain_amount > 0.f ? -1.f : out_max);
   // v0.9.6 轻度锐化（luma USM，滚降后 OETF 前；0 = 关 = A/B 通路）
   glUniform1f(u_out_.sharpen, p.sharpen);
   glUniform1f(u_out_.rolloff, p.hl_rolloff > 0.5f ? 1.0f : 0.0f);   // 0.12.166：高光滚降开关
   // E4-2 暗角（vignette）：域常数在 CPU 侧算好（shader 内不做 W/H 除法）。
   // pv 尺度 = (W,H)/max(W,H)；fscale 的 100/min(W,H) 下限 = darktable 同款抗锯齿
   // 保护（feather=0 ⇒ 不产生硬边）。[66] ≥ 0 ⇒ uVigBrightness = 0 ⇒ shader 整段跳过。
-  const float vig_max = static_cast<float>(std::max(w, h));
-  const float vig_min = static_cast<float>(std::min(w, h));
-  glUniform2f(u_out_.vig_scale, static_cast<float>(w) / vig_max,
-              static_cast<float>(h) / vig_max);
-  glUniform1f(u_out_.vig_dscale,
-              std::clamp(p.vignette_radius, 0.0f, 200.0f) / 100.0f);
-  glUniform1f(u_out_.vig_fscale,
-              std::max(p.vignette_feather, 100.0f / vig_min) / 100.0f);
-  glUniform1f(u_out_.vig_brightness,
-              std::clamp(p.vignette_strength, -1.0f, 0.0f));
+  bindVignette(w, h, p, u_out_.vig_scale, u_out_.vig_dscale, u_out_.vig_fscale,
+               u_out_.vig_falloff, u_out_.vig_brightness);
   // ── U-4 清晰度 + 影调分区 + 褪色（display 域；**与 passStyle 的同名段逐字同式**）──
   // 落点 = shader 的 srgbEncode 之后 ⇒ 与 kFsStyle 的输入域（已成片 sRGB）**同域**，
   // 因此这三段的公式全段照抄 passStyle（系数/权重/区间/先后序），不重设计。
@@ -22807,6 +23547,7 @@ void FrameRenderer::passOutput(int w, int h, const FilmParams& p, bool flip_y,
   bindLut(u_out_.lut, u_out_.lut_on, u_out_.lut_strength, u_out_.lut_dmin,
           u_out_.lut_dinv, u_out_.lut_size, p.lut_strength);
   glDrawArrays(GL_TRIANGLES, 0, 3);
+  if (p.grain_amount > 0.f) finishGrain(w, h, p, out_max, zebra ? p.zebra_thr : 0.f);
 }
 
 }  // namespace filmkit

@@ -186,37 +186,6 @@ class PresetPanelUiTest {
         }
     }
 
-    /**
-     * **源码哨兵**：`EditorScreen.kt` 里每一条 `presets = …` 刷新都必须带上内置包 ——
-     * 要么 `mergePresets(..., BuiltinPresets.load(context))`（写路径），要么
-     * `BuiltinPresets.all(context, prefs)`（打开面板）。
-     *
-     * 为什么值得用正则读源码：这个坑（只赋 `PresetStore` 的返回值 ⇒ 内置三条当场消失）
-     * 已经犯过一次（P-2c），而它**不会编译失败、不会崩**，只在界面上少三条 ——
-     * 靠人记得在每条新路径上写 `mergePresets` 是不可靠的。
-     *
-     * ★ PS-2b：写路径从五条（保存 / 更新 / 改名 / 复制 / 删除）收窄到**两条**
-     *（新增 + 删除）⇒ 条数下限跟着改；若将来有人把赋值写成跨行，条数会掉到 3 以下 ⇒ 红
-     *（哨兵失效必须自己喊出来，而不是静默放过）。
-     */
-    @Test
-    fun everyPresetListRefreshCarriesTheBuiltinPackage() {
-        val assigns = Regex("""(?m)^\s*presets = .*\(.*$""").findAll(editorSrc).map { it.value.trim() }.toList()
-        assertTrue(
-            "只解析到 ${assigns.size} 条 presets = … ⇒ 正则或源码结构变了（本哨兵已失效）",
-            assigns.size >= 3,
-        )
-        for (a in assigns) {
-            val ok = a.contains("BuiltinPresets.all(") ||
-                (a.contains("mergePresets(") && a.contains("BuiltinPresets.load("))
-            assertTrue("列表刷新必须带内置包（否则内置三条当场消失）：$a", ok)
-        }
-        // 反向哨兵：两条写路径（新增 / 删除）都在
-        for (fn in listOf("PresetStore.upsert", "PresetStore.delete")) {
-            assertTrue("$fn 的调用点消失了 ⇒ 本哨兵覆盖的写路径变了，需同步更新", editorSrc.contains(fn))
-        }
-    }
-
     // ── ③ 新增（保存当前为新预设）────────────────────────────────────────────
 
     /** 新建态只有「保存当前参数为新预设」：没有"改已有预设"的三个动作（那是拍照界面的）。 */

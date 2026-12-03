@@ -66,8 +66,12 @@ import com.filmkit.app.camera.BuiltinPresets
 import com.filmkit.app.camera.CameraAudit
 import com.filmkit.app.camera.CameraController
 import com.filmkit.app.camera.NoiseCalibStore
+import com.filmkit.app.camera.EngineScope
+import com.filmkit.app.camera.DigitalCameraAssets
+import com.filmkit.app.camera.DigitalCameraSettings
 import com.filmkit.app.camera.SpektrafilmAssets
 import com.filmkit.app.camera.SpektrafilmSettings
+import com.filmkit.app.camera.SPEKTRAFILM_VULKAN_PREF
 import com.filmkit.app.camera.resolveCameraPreset
 import com.filmkit.app.diag.Heif10BitProbe
 import kotlinx.coroutines.Dispatchers
@@ -655,7 +659,7 @@ private fun ToneColorDrawerContent() {
     val presetEngineSlot = remember {
         resolveCameraPreset(
             prefs.getString("camera_preset_id", null),
-            BuiltinPresets.all(context, prefs),
+            BuiltinPresets.forCamera(context, prefs),
         ).slots[ENGINE_SLOT]?.toInt() ?: CameraPresets.DEFAULT_ENGINE_SLOT
     }
     // ★ 阶段 3b（用户 2026-10-14 拍板）：**生效引擎** = 上面的预设 `[98]` ⊕ 下面那个三档开关。
@@ -675,8 +679,8 @@ private fun ToneColorDrawerContent() {
     SettingValueRow(
         title = "引擎插槽",
         subtitle = "跟随预设 = 每条预设用自己存的引擎（在「完整参数」页改）；强制 = 全局覆盖，" +
-            "只作用于拍照链路（编辑器仍按照片拍摄时的引擎）。filmic（胶片曲线）与 sigmoid" +
-            "（暗table 对数逻辑）是两条不同的影调曲线。Spektrafilm：RAW 多帧与 HDR，预览仅供构图",
+            "编辑器仍按照片拍摄时的引擎。filmic（胶片曲线）与 sigmoid" +
+            "（暗table 对数逻辑）是两条不同的影调曲线。Spektrafilm 与数码相机支持 RAW 多帧与 HDR",
         valueText = engineOverrideLabel(engineOverride),
         onTap = {
             val v = nextEngineOverride(engineOverride)
@@ -689,7 +693,21 @@ private fun ToneColorDrawerContent() {
         },
     )
 
-    if (engineSlot == 2) SpektrafilmControls(prefs)
+    if (engineSlot == 2) {
+        var spectral by remember { mutableStateOf(SpektrafilmSettings.read(prefs)) }
+        SpektrafilmControls(spectral) {
+            spectral = it
+            it.save(prefs)
+        }
+    }
+
+    if (engineSlot == EngineScope.DIGITAL_SLOT) {
+        var digital by remember { mutableStateOf(DigitalCameraSettings.read(prefs)) }
+        DigitalCameraControls(digital) {
+            digital = it
+            it.save(prefs)
+        }
+    }
 
     // ★ 阶段 3：下面这些旋钮分别写进 `[28]` / `[20][21]` / `[37]` / `[38]` / `[36]`，而
     // `engine_slot != 0` 时这些槽在参数组装处被置**恒等**（`EngineScope.NEUTRALIZE`）⇒
@@ -1062,6 +1080,33 @@ private fun LowLightDrawerContent() {
 private fun LabDrawerContent() {
     val context = LocalContext.current
     val prefs = remember { context.getSharedPreferences("filmkit", 0) }
+
+    var vulkanEnabled by remember { mutableStateOf(prefs.getBoolean(SPEKTRAFILM_VULKAN_PREF, false)) }
+    var vulkanSupported by remember { mutableStateOf<Boolean?>(null) }
+    LaunchedEffect(Unit) {
+        vulkanSupported = withContext(Dispatchers.IO) {
+            try {
+                EngineBridge.ensureLoaded()
+                EngineBridge.nativeSupportsSpektrafilmVulkan()
+            } catch (_: LinkageError) {
+                false
+            }
+        }
+    }
+    SettingSwitchRow(
+        title = "Vulkan 成片加速",
+        subtitle = when (vulkanSupported) {
+            null -> "正在检测设备…"
+            false -> "此设备不支持当前 Vulkan 成片后端"
+            true -> "加速 Spektrafilm 成片，失败时自动回退"
+        },
+        checked = vulkanSupported == true && vulkanEnabled,
+        onChecked = {
+            vulkanEnabled = it
+            prefs.edit().putBoolean(SPEKTRAFILM_VULKAN_PREF, it).apply()
+        },
+        enabled = vulkanSupported == true,
+    )
 
     // 0.12.258：重读回类诊断（默认关）。开 = 每张成片多读回顶部 20% 天空剖面
     // （skyD4/skyFm/skyOut）与 4 条亮度剖面（d4Y/fmY），约 200 次逐行 glReadPixels；
@@ -1774,7 +1819,7 @@ internal fun SectionHeader(text: String) {
 
 /** 开关行：标题 + 次级说明 + 强调色开关（切换带 CONTEXT_CLICK 触感） */
 @Composable
-private fun SettingSwitchRow(
+internal fun SettingSwitchRow(
     title: String,
     subtitle: String?,
     checked: Boolean,
@@ -1895,36 +1940,45 @@ private fun SettingNavRow(title: String, subtitle: String?, onTap: () -> Unit) {
 }
 
 @Composable
-private fun SpektrafilmControls(prefs: android.content.SharedPreferences) {
+internal fun SpektrafilmControls(
+    settings: SpektrafilmSettings,
+    onChange: (SpektrafilmSettings) -> Unit,
+) {
     val context = LocalContext.current
     val catalog = remember { SpektrafilmAssets.catalog(context) }
-    var settings by remember { mutableStateOf(SpektrafilmSettings.read(prefs)) }
     var choosing by remember { mutableStateOf("") }
-    var vulkanSupported by remember { mutableStateOf<Boolean?>(null) }
     val films = remember(catalog) { catalog.distinctBy { it.film } }
-    val selected = catalog.first { it.film == settings.film && (it.positive || it.paper == settings.paper) }
-    fun commit(next: SpektrafilmSettings) { settings = next; next.save(prefs) }
-    SpektrafilmChoiceRow("Spektrafilm · 胶片", selected.filmName) { choosing = "film" }
-    Text(if (selected.positive) "正片直扫" else "负片 → 相纸 → 扫描",
+    val selected = catalog.firstOrNull {
+        it.film == settings.film && (it.positive || it.paper == settings.paper)
+    } ?: catalog.firstOrNull { it.film == settings.film } ?: catalog.firstOrNull() ?: return
+    fun commit(next: SpektrafilmSettings) = onChange(next)
+    ProfileChoiceRow("胶片", selected.filmName) { choosing = "film" }
+    Text(selected.scanName.ifEmpty { if (selected.positive) "正片直扫" else "负片 → 相纸 → 扫描" },
         color = FilmTheme.CreamDim, fontSize = 12.sp, modifier = Modifier.padding(vertical = 6.dp))
     if (!selected.positive) {
-        SpektrafilmChoiceRow("相纸／印相片", selected.paperName) { choosing = "paper" }
+        ProfileChoiceRow("相纸／印相片", selected.paperName) { choosing = "paper" }
     }
     if (choosing.isNotEmpty()) {
-        val choices = if (choosing == "film") films else catalog.filter { it.film == settings.film }
+        val choices = if (choosing == "film") films else catalog.filter { it.film == selected.film }
         androidx.compose.material3.AlertDialog(
             onDismissRequest = { choosing = "" },
             title = { Text(if (choosing == "film") "胶片" else "相纸／印相片") },
             text = {
                 Column(Modifier.verticalScroll(rememberScrollState())) {
                     choices.forEach { recipe ->
-                        val checked = if (choosing == "film") recipe.film == settings.film else recipe.paper == settings.paper
+                        val checked = if (choosing == "film") recipe.film == selected.film else recipe.paper == selected.paper
                         Row(Modifier.fillMaxWidth().clickable {
-                            commit(if (choosing == "film") settings.copy(film = recipe.film) else settings.copy(paper = recipe.paper))
+                            val paper = if (recipe.positive) settings.paper else if (choosing == "film") {
+                                catalog.firstOrNull { it.film == recipe.film && it.paper == settings.paper }?.paper
+                                    ?: recipe.paper
+                            } else recipe.paper
+                            commit(settings.copy(film = recipe.film, paper = paper))
                             choosing = ""
                         }.padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                             androidx.compose.material3.RadioButton(checked, onClick = null)
-                            Text(if (choosing == "film") recipe.filmName + (if (recipe.positive) " · 正片直扫" else "") else recipe.paperName,
+                            Text(if (choosing == "film") {
+                                if (recipe.positive) recipe.title else recipe.filmName
+                            } else recipe.paperName,
                                 modifier = Modifier.weight(1f), fontSize = 14.sp)
                         }
                     }
@@ -1933,28 +1987,7 @@ private fun SpektrafilmControls(prefs: android.content.SharedPreferences) {
             confirmButton = {},
         )
     }
-    LaunchedEffect(Unit) {
-        val supported = withContext(Dispatchers.IO) {
-            try {
-                EngineBridge.ensureLoaded()
-                EngineBridge.nativeSupportsSpektrafilmVulkan()
-            } catch (_: LinkageError) {
-                false
-            }
-        }
-        if (!supported && settings.vulkan) commit(settings.copy(vulkan = false))
-        vulkanSupported = supported
-    }
-    SettingSwitchRow("Vulkan 成片加速",
-        when (vulkanSupported) {
-            null -> "正在检测设备…"
-            false -> "此设备不支持当前 Vulkan 成片后端"
-            true -> "Spektrafilm 走 Vulkan；运行失败自动回退，不改变取景设置"
-        },
-        checked = vulkanSupported == true && settings.vulkan,
-        onChecked = { if (!it || vulkanSupported == true) commit(settings.copy(vulkan = it)) },
-        enabled = vulkanSupported == true)
-    SettingSwitchRow("Spektrafilm · 颗粒", null, settings.grain,
+    SettingSwitchRow("颗粒", null, settings.grain,
         onChecked = { commit(settings.copy(grain = it)) })
     if (settings.grain) {
         SliderRow("颗粒面积倍率", null, settings.grainArea.toFloat(), 0.1f..4f, 0,
@@ -1962,9 +1995,9 @@ private fun SpektrafilmControls(prefs: android.content.SharedPreferences) {
         SliderRow("颗粒模糊", null, settings.grainBlur.toFloat(), 0f..3f, 0,
             { "%.2f px".format(it) }) { commit(settings.copy(grainBlur = it.toDouble())) }
     }
-    SliderRow("晕光倍率", null, settings.halation.toFloat(), 0f..3f, 0,
+    SliderRow("光晕倍率", "调节胶片反射形成的光晕", settings.halation.toFloat(), 0f..3f, 0,
         { "%.2f".format(it) }) { commit(settings.copy(halation = it.toDouble())) }
-    SliderRow("散射倍率", null, settings.scatter.toFloat(), 0f..3f, 0,
+    SliderRow("柔光（胶片散射）", "调节胶片内部散射的柔化程度", settings.scatter.toFloat(), 0f..3f, 0,
         { "%.2f".format(it) }) { commit(settings.copy(scatter = it.toDouble())) }
     SliderRow("DIR 倍率", null, settings.dir.toFloat(), 0f..2f, 0,
         { "%.2f".format(it) }) { commit(settings.copy(dir = it.toDouble())) }
@@ -1983,7 +2016,7 @@ private fun SpektrafilmControls(prefs: android.content.SharedPreferences) {
 }
 
 @Composable
-private fun SpektrafilmChoiceRow(title: String, value: String, onClick: () -> Unit) {
+private fun ProfileChoiceRow(title: String, value: String, onClick: () -> Unit) {
     Row(Modifier.fillMaxWidth().clickable(onClick = onClick).padding(vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f)) {
@@ -2009,7 +2042,7 @@ private fun SliderRow(
     valueText: (Float) -> String,
     onCommit: (Float) -> Unit,
 ) {
-    var v by remember { mutableStateOf(initial) }
+    var v by remember(initial) { mutableStateOf(initial) }
     Column(Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(label, color = FilmTheme.Cream, fontSize = 14.sp, modifier = Modifier.weight(1f))
@@ -2041,5 +2074,75 @@ private fun SliderRow(
                 inactiveTrackColor = FilmTheme.ChipBorder,
             ),
         )
+    }
+}
+
+
+@Composable
+internal fun DigitalCameraControls(
+    settings: DigitalCameraSettings,
+    onChange: (DigitalCameraSettings) -> Unit,
+) {
+    val context = LocalContext.current
+    val catalog = remember { runCatching { DigitalCameraAssets.catalog(context) }.getOrDefault(emptyList()) }
+    var choosing by remember { mutableStateOf(false) }
+    val selected = catalog.firstOrNull { it.id == settings.id }
+    ProfileChoiceRow("数码相机 profile", selected?.name ?: settings.id) { choosing = true }
+    if (catalog.isEmpty()) {
+        Text("数码相机 profile 加载失败", color = FilmTheme.CreamDim, fontSize = 12.sp)
+    }
+    if (choosing) {
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { choosing = false },
+            title = { Text("数码相机 profile") },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState())) {
+                    catalog.forEach { profile ->
+                        Row(Modifier.fillMaxWidth().clickable {
+                            onChange(settings.copy(id = profile.id))
+                            choosing = false
+                        }.padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                            androidx.compose.material3.RadioButton(profile.id == settings.id, onClick = null)
+                            Text(profile.name, modifier = Modifier.weight(1f), fontSize = 14.sp)
+                        }
+                    }
+                }
+            },
+            confirmButton = {},
+        )
+    }
+    if (settings.id == "leica_m9") {
+        SettingSwitchRow("M9 原厂锐化", "在红蓝重建前锐化绿色通道", settings.m9Sharpening,
+            { onChange(settings.copy(m9Sharpening = it)) })
+        if (settings.m9Sharpening) {
+            val sharpeningLevels = listOf("Off · 微锐化", "低", "标准", "中高", "高")
+            SliderRow("M9 原厂锐化档位", null, settings.m9SharpeningLevel.toFloat(), 0f..4f, 3,
+                { sharpeningLevels[it.roundToInt().coerceIn(0, 4)] }) {
+                onChange(settings.copy(m9SharpeningLevel = it.roundToInt().coerceIn(0, 4)))
+            }
+        }
+        SettingSwitchRow("M9 原厂白平衡", "用手机同帧白点，在 Bayer 阶段按固件定点运算",
+            settings.m9WhiteBalance, { onChange(settings.copy(m9WhiteBalance = it)) })
+        SettingSwitchRow("M9 原厂曝光归一化", "在白平衡的最低通道增益低于 1 时统一提亮",
+            settings.m9ExposureNormalization, { onChange(settings.copy(m9ExposureNormalization = it)) })
+        SettingSwitchRow("M9 原厂高光处理", "限制重建后的红蓝通道至 14 位范围",
+            settings.m9HighlightClipping, { onChange(settings.copy(m9HighlightClipping = it)) })
+        val levels = listOf("最低 · −2", "低 · −1", "标准 · 0", "高 · +1", "最高 · +2")
+        SliderRow("M9 原厂饱和度", "选择固件原始矩阵；淡色也会受到影响", settings.saturation.toFloat(), 0f..4f, 3,
+            { levels[it.roundToInt().coerceIn(0, 4)] }) {
+            onChange(settings.copy(saturation = it.roundToInt().coerceIn(0, 4)))
+        }
+        SliderRow("M9 原厂对比度", "选择固件原始影调曲线", settings.contrast.toFloat(), 0f..4f, 3,
+            { levels[it.roundToInt().coerceIn(0, 4)] }) {
+            onChange(settings.copy(contrast = it.roundToInt().coerceIn(0, 4)))
+        }
+        Text("基础页可调曝光、色温、色调、高光、阴影、色阶和清晰度；高级页可调分离色调、褪色、暗角、光晕、柔光及颗粒。", color = FilmTheme.CreamDim, fontSize = 12.sp)
+    }
+    SliderRow("锐化半径", "以 4000 px 长边为基准，随输出尺寸缩放", settings.sharpRadius.toFloat(), 0f..3f, 0,
+        { "%.2f px".format(it) }) { onChange(settings.copy(sharpRadius = it.toDouble())) }
+    SliderRow("锐化强度", null, settings.sharpAmount.toFloat(), 0f..2f, 0,
+        { "%.2f".format(it) }) { onChange(settings.copy(sharpAmount = it.toDouble())) }
+    androidx.compose.material3.TextButton(onClick = { onChange(DigitalCameraSettings(id = settings.id)) }) {
+        Text("恢复相机默认参数")
     }
 }

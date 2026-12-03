@@ -6,6 +6,8 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -37,8 +39,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.filmkit.app.camera.CAMERA_PATH_SLOTS
+import com.filmkit.app.camera.CameraPresetCapture
 import com.filmkit.app.camera.EditorPreset
 import com.filmkit.app.camera.EngineScope
+import com.filmkit.app.camera.SpektrafilmSettings
 import com.filmkit.app.camera.cameraPresetParams
 import com.filmkit.app.lut.LutLibrary
 
@@ -113,10 +117,11 @@ import com.filmkit.app.lut.LutLibrary
 // 纯逻辑（无 Compose / 无 Context ⇒ JVM 单测直接驱动）
 // ─────────────────────────────────────────────────────────────────────────────
 
-/** 分段切换的两档。 */
+/** 配方分段只在 Spektrafilm 可编辑时出现。 */
 internal enum class FullParamTab(val title: String) {
     BASIC("基础"),
     ADVANCED("高级"),
+    RECIPE("配方"),
 }
 
 /**
@@ -282,6 +287,7 @@ internal fun fullParamSections(
     val params = when (tab) {
         FullParamTab.BASIC -> CAMERA_TUNABLE_PARAMS.filter { it.key in BASIC_PARAM_KEYS }
         FullParamTab.ADVANCED -> CAMERA_TUNABLE_PARAMS
+        FullParamTab.RECIPE -> return emptyList()
     }.filter { paramActiveInEngine(it, engineSlot) }
     val out = ArrayList<FullParamSection>(FULL_GRID_COLUMNS)
     for (g in listOf(GRP_ADJUST, GRP_COLOR, GRP_FILM)) {
@@ -348,7 +354,7 @@ internal fun fullEditLutFields(lutId: String?, lutStrength: Double): Pair<String
 /** 这条预设的 LUT 字段是否需要因为本页的选择而改写（相同 ⇒ 不白写一次库）。 */
 internal fun fullEditLutChanged(p: EditorPreset, lutId: String?, lutStrength: Double): Boolean {
     val (id, s) = fullEditLutFields(lutId, lutStrength)
-    return p.lutId != id || p.lutStrength != s
+    return p.lutId != id || p.lutStrength.toFloat() != s.toFloat()
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -384,6 +390,9 @@ internal fun CameraPresetFullEdit(
     overrides: CameraParamOverrides?,
     lutId: String?,
     lutStrength: Float,
+    lutLoading: Boolean,
+    capture: CameraPresetCapture,
+    spectralDefaults: SpektrafilmSettings,
     lutCats: List<String>,
     lutCatOf: Map<String, String>,
     lutPreviews: Map<String, Bitmap>,
@@ -416,13 +425,27 @@ internal fun CameraPresetFullEdit(
     // 缓存 = 设置页改档后这里可能还按旧档提示（渲染侧已经是"每次下发前读一次"）。
     val engineOverride = engineOverrideOf(prefs)
     val engineSlot = effectiveEngineSlotOf(prefs, presetEngineSlot)
-    var tab by remember { mutableStateOf(FullParamTab.BASIC) }
+    val recipeSlot = if (EngineScope.usesRawProfile(engineSlot)) engineSlot else presetEngineSlot
+    val showSpectral = recipeSlot == EngineScope.SPEKTRAFILM_SLOT
+    val showDigital = recipeSlot == EngineScope.DIGITAL_SLOT
+    val showRecipe = showSpectral || showDigital
+    val showLut = !showRecipe
+    fun editCapture(next: CameraPresetCapture) {
+        val draft = (mine ?: CameraParamOverrides(preset.id)).copy(capture = next.takeUnless { it == preset.capture })
+        onPreview(draft)
+        onOverrides(draft)
+    }
+    var selectedTab by remember { mutableStateOf(FullParamTab.BASIC) }
+    val tab = if (!showRecipe && selectedTab == FullParamTab.RECIPE) FullParamTab.BASIC else selectedTab
+    val scrollState = key(tab) { rememberScrollState() }
     var selected by remember { mutableStateOf<String?>(null) }
     var cat by remember { mutableStateOf<String?>(null) }
     val drag = remember { FullEditDrag() }
     // engineSlot 进 key：切引擎 ⇒ 网格重算（不属于该引擎的参数项整条消失）
     val sections = remember(tab, included, engineSlot) { fullParamSections(tab, included, engineSlot) }
-    val canSave = fullEditSaveEnabled(mine)
+    val hasParamEdits = fullEditSaveEnabled(mine)
+    val canSave = (!showLut || !lutLoading) && (hasParamEdits ||
+        (showLut && fullEditLutChanged(preset, lutId, lutStrength.toDouble())))
     val entries = remember(cat, lutCatOf) {
         LutLibrary.entries(context).filter { cat == null || lutCatOf[it.id] == cat }
     }
@@ -525,8 +548,7 @@ internal fun CameraPresetFullEdit(
                 // 未注册值（按契约走跟随预设）与跟随档都不提示 —— 与本页网格的判据同源。
                 if (engineOverride in ENGINE_SLOT_CHOICES) {
                     Text(
-                        "设置页已强制「${engineOverrideLabel(engineOverride)}」⇒ 本条预设的引擎插槽" +
-                            "暂不生效（画面与下方参数按「${engineOverrideLabel(engineOverride)}」）",
+                        "设置页已强制「${engineOverrideLabel(engineOverride)}」",
                         color = FilmTheme.CreamDim,
                         fontSize = 10.sp,
                         maxLines = 2,
@@ -534,33 +556,35 @@ internal fun CameraPresetFullEdit(
                         modifier = Modifier.padding(start = 12.dp, top = 4.dp),
                     )
                 }
-                LazyRow(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    modifier = Modifier.padding(start = 12.dp, top = 8.dp),
-                ) {
-                    item { SheetPill("全部", selected = cat == null) { cat = null } }
-                    items(lutCats) { c -> SheetPill(c, selected = cat == c) { cat = c } }
-                }
-                LazyRow(
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    modifier = Modifier.padding(start = 12.dp, top = 10.dp, end = 12.dp),
-                ) {
-                    item {
-                        LutCard(label = "无", selected = lutId == null, preview = null) { onPickLut(null) }
+                if (showLut) {
+                    LazyRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.padding(start = 12.dp, top = 8.dp),
+                    ) {
+                        item { SheetPill("全部", selected = cat == null) { cat = null } }
+                        items(lutCats) { c -> SheetPill(c, selected = cat == c) { cat = c } }
                     }
-                    items(entries, key = { it.id }) { e ->
-                        LutCard(
-                            label = e.label,
-                            selected = lutId == e.id,
-                            preview = lutPreviews[e.id],
-                        ) { onPickLut(e) }
+                    LazyRow(
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.padding(start = 12.dp, top = 10.dp, end = 12.dp),
+                    ) {
+                        item {
+                            LutCard(label = "无", selected = lutId == null, preview = null) { onPickLut(null) }
+                        }
+                        items(entries, key = { it.id }) { e ->
+                            LutCard(
+                                label = e.label,
+                                selected = lutId == e.id,
+                                preview = lutPreviews[e.id],
+                            ) { onPickLut(e) }
+                        }
                     }
                 }
             }
 
             // ── 「编辑」区：滤镜强度（0–150%，右侧百分比）──────────────────────
             // 复用 StrengthRow（与 LUT sheet 同一行组件、同一量程 = LutStrengthParam.range）
-            StrengthRow(
+            if (showLut) StrengthRow(
                 initial = lutStrength,
                 onCommit = onStrength,
                 onFinished = onStrengthFinished,
@@ -584,11 +608,11 @@ internal fun CameraPresetFullEdit(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    FullParamTab.entries.forEach { t ->
+                    FullParamTab.entries.filter { showRecipe || it != FullParamTab.RECIPE }.forEach { t ->
                         SheetPill(t.title, selected = tab == t) {
                             // 切档 ⇒ 收起滑杆（选中的那格在新档里可能根本不存在）
                             if (tab != t) {
-                                tab = t
+                                selectedTab = t
                                 selected = null
                             }
                         }
@@ -596,11 +620,11 @@ internal fun CameraPresetFullEdit(
                     Spacer(Modifier.weight(1f))
                     Text(
                         "⟳ 重置",
-                        color = if (canSave) FilmTheme.Cream else DisabledInk,
+                        color = if (hasParamEdits) FilmTheme.Cream else DisabledInk,
                         fontSize = 12.sp,
                         fontFamily = FilmTheme.Mono,
                         modifier = Modifier
-                            .pressScale(enabled = canSave, onTap = {
+                            .pressScale(enabled = hasParamEdits, onTap = {
                                 val reset = resetFullParamOverrides(mine)
                                 onOverrides(reset)
                                 // 立刻下发：只清 state 不改画面的话，「重置」就是点了没反应
@@ -615,9 +639,26 @@ internal fun CameraPresetFullEdit(
                     Modifier
                         .fillMaxWidth()
                         .weight(1f)
-                        .verticalScroll(rememberScrollState())
+                        .verticalScroll(scrollState)
                         .padding(horizontal = 8.dp, vertical = 6.dp),
                 ) {
+                    if (tab == FullParamTab.BASIC) {
+                        Column(Modifier.padding(horizontal = 4.dp)) {
+                            CapturePresetControls(capture, prefs, ::editCapture)
+                        }
+                    } else if (tab == FullParamTab.RECIPE) {
+                        Column(Modifier.padding(horizontal = 4.dp)) {
+                            if (showDigital) {
+                                DigitalCameraControls(capture.digitalOf(prefs)) {
+                                    editCapture(capture.copy(digital = it))
+                                }
+                            } else {
+                                SpektrafilmControls(capture.spectral ?: spectralDefaults) {
+                                    editCapture(capture.copy(spectral = it))
+                                }
+                            }
+                        }
+                    }
                     sections.forEach { sec ->
                         Text(
                             sec.title,
@@ -694,14 +735,13 @@ private val DisabledInk = FilmTheme.CreamDim.copy(alpha = 0.35f)
  * @param engineSlot 当前引擎（= `film[ENGINE_SLOT]`）
  * @param onPick 选中某个引擎（写入 `[98]`，见调用点）
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun EngineSlotSelector(engineSlot: Int, onPick: (Int) -> Unit) {
-    Row(
+    Column(
         Modifier
             .fillMaxWidth()
-            .padding(start = 12.dp, top = 6.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
+            .padding(horizontal = 12.dp, vertical = 6.dp),
     ) {
         Text(
             "引擎插槽",
@@ -709,13 +749,43 @@ private fun EngineSlotSelector(engineSlot: Int, onPick: (Int) -> Unit) {
             fontSize = 10.sp,
             fontFamily = FilmTheme.Mono,
         )
-        ENGINE_SLOT_CHOICES.forEach { slot ->
-            SheetPill(
-                label = presetDetailRowOf(ENGINE_SLOT, slot.toDouble()).value,
-                selected = engineSlot == slot,
-            ) { onPick(slot) }
+        FlowRow(
+            modifier = Modifier.padding(top = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            ENGINE_SLOT_CHOICES.forEach { slot ->
+                SheetPill(
+                    label = presetDetailRowOf(ENGINE_SLOT, slot.toDouble()).value,
+                    selected = engineSlot == slot,
+                ) { onPick(slot) }
+            }
         }
     }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun CapturePresetControls(
+    capture: CameraPresetCapture,
+    prefs: android.content.SharedPreferences,
+    onChange: (CameraPresetCapture) -> Unit,
+) {
+    Text("多帧融合", color = FilmTheme.Cream, fontSize = 14.sp)
+    FlowRow(
+        modifier = Modifier.padding(top = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        val selected = capture.mfnrOf(prefs)
+        listOf("关", "自动", "开").forEachIndexed { mode, label ->
+            SheetPill(label, selected = selected == mode) { onChange(capture.copy(mfnr = mode)) }
+        }
+    }
+    Text("M 档 RAW · 质量去马赛克", color = FilmTheme.CreamDim, fontSize = 10.sp,
+        modifier = Modifier.padding(top = 4.dp))
+    SettingSwitchRow("HDR 成片", "Ultra HDR 增益图", capture.hdrOf(prefs),
+        onChecked = { onChange(capture.copy(hdr = it)) })
 }
 
 /**

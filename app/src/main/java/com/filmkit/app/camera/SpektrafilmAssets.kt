@@ -28,11 +28,14 @@ internal object SpektrafilmAssets {
             val p = entries.getJSONObject(i)
             SpektrafilmRecipe(p.getString("id"), p.getString("film"), p.getString("filmName"),
                 p.getBoolean("positive"), p.getString("paper"), p.getString("paperName"),
-                p.getString("asset"), p.getString("sha256"), p.getString("response"), p.getString("responseSha256"))
+                p.getString("asset"), p.getString("sha256"), p.getString("response"), p.getString("responseSha256"),
+                p.optString("scanName"))
         }.also { recipes = it }
     }
 
-    @Synchronized fun prepare(context: Context, settings: SpektrafilmSettings): SpektrafilmCapture {
+    @Synchronized fun prepare(
+        context: Context, settings: SpektrafilmSettings, useVulkan: Boolean = false,
+    ): SpektrafilmCapture {
         val recipe = catalog(context).firstOrNull {
             it.film == settings.film && (it.positive || it.paper == settings.paper)
         } ?: error("Unknown Spektrafilm recipe: ${settings.film} / ${settings.paper}")
@@ -58,7 +61,7 @@ internal object SpektrafilmAssets {
                 kv("mapped" to mapped, "ms" to (SystemClock.elapsedRealtimeNanos() - startNs) / 1e6))
         }
         return SpektrafilmCapture(recipe, settings,
-            asset(recipe.asset, recipe.sha256), asset(recipe.response, recipe.responseSha256))
+            asset(recipe.asset, recipe.sha256), asset(recipe.response, recipe.responseSha256), useVulkan)
     }
 
     @Synchronized fun ensureReady(context: Context): Boolean {

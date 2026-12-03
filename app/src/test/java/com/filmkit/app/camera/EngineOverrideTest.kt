@@ -248,19 +248,19 @@ class EngineOverrideTest {
         assertArrayEquals("调用方数组逐位不变", short, forced0, 0.0)
     }
 
-    // ── 接缝：档位只许进拍照链（[98] 的写法与读法都必须收口）──────────────────────
+    // ── 接缝：档位只作用于相机（[98] 的写法与读法都必须收口）──────────────────────
 
     /**
-     * 两条结构性纪律（本卡的"只做渲染侧、编辑器不接"是**设计约束**，不是实现细节）：
+     * 三条结构性纪律（本卡的"只做渲染侧、编辑器不接"是**设计约束**，不是实现细节）：
      *  1. prefs 键 `engine_override` 只有**一个**读点（`CameraController.captureEngineOverride`）
      *     —— 多一处读点 = 多一处漂移面；
-     *  2. `CameraController` 的 5 个拍照下发点**全部**走它，一个都不许裸调 `engineScoped(`
+     *  2. `CameraController` 的拍照及取景都走统一入口，禁止裸调 `engineScoped(`
      *     （裸调 = 那一链悄悄退回"跟随预设"）；
      *  3. 编辑器链路必须裸调单参 `engineScoped(film)` —— 编辑一张照片要用它**拍摄时**的引擎，
      *     接了设置页档位就会"编辑旧照片突然变样"。
      */
     @Test
-    fun overridePrefIsReadOnlyByTheCaptureChain() {
+    fun overridePrefIsReadOnlyByTheCameraChain() {
         val camera = File("src/main/java/com/filmkit/app/camera/CameraController.kt").readText()
         val editor = File("src/main/java/com/filmkit/app/camera/EditorEngineSession.kt").readText()
 
@@ -274,8 +274,8 @@ class EngineOverrideTest {
             1, Regex("engineScoped\\(").findAll(camera).count(),
         )
         assertEquals(
-            "作用域入口：快门冻结，预览和诊断保留原入口",
-            5, Regex("engineScopedForCapture\\(").findAll(camera).count(),
+            "作用域入口：包含 RAW 取景提交",
+            6, Regex("engineScopedForCapture\\(").findAll(camera).count(),
         )
         assertTrue("快门冻结后的参数被单帧与多帧消费", "acceptedCaptureFilm(compensate = true)" in camera)
         assertEquals(2, Regex("acceptedCaptureFilm\\(\\)").findAll(camera).count())

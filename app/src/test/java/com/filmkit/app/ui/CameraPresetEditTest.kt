@@ -277,8 +277,8 @@ class CameraPresetEditTest {
     fun everyNonTunableRowCarriesAReason() {
         assertEquals(CameraParamAdjustability.TUNABLE, cameraParamAdjustability(4))
         assertNull("可调项不占提示行", cameraParamAdjustabilityNote(4))
-        assertEquals(CameraParamAdjustability.NO_SLIDER, cameraParamAdjustability(26))
-        assertNotNull("颗粒没有滑杆 ⇒ 要说清", cameraParamAdjustabilityNote(26))
+        assertEquals(CameraParamAdjustability.TUNABLE, cameraParamAdjustability(26))
+        assertNull("颗粒已有滑杆", cameraParamAdjustabilityNote(26))
         assertEquals(CameraParamAdjustability.CAMERA_IGNORED, cameraParamAdjustability(69))
         assertNotNull("拍照不读的槽 ⇒ 要说清", cameraParamAdjustabilityNote(69))
 

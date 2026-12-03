@@ -103,15 +103,8 @@ struct FilmParams {
   float split_warm = 0.0f;    // 23 阴影偏暖
   float split_cool = 0.0f;    // 24 高光偏冷
   float monochrome = 0.0f;    // 25
-  // [26][27] v0.11.0（E4-1）**语义重定义**（shader 侧由 E4-3 对齐 darktable grain.c）：
-  //   [26] `grain_amount` = darktable `strength`（0..100 → 进相纸 LUT 时 ×0.15）。
-  //        ⚠️ **默认必须保持 0.0 = 整段旁路**（ADR-10 硬约束）：给非零会让所有用户
-  //        现有拍摄立刻带上颗粒 = 成片外观回归。颗粒只由预设/编辑器显式开启。
-  //   [27] `grain_size` = darktable `scale` = **ISO（20..6400，越大颗粒越粗）**，
-  //        旧语义是倒置的（越大越细）且无范围夹取。默认 400 = 手机画幅下的标定
-  //        起点（400 ≈ 9px；1600 的 12.5px 过大，见设计文档 §3.1.4）。
-  //        amount = 0 时不可达（无效果），显式给 400 是为了修掉"`neutral()` 未设置
-  //        vs 本处兜底 1.0"的漂移（勘察 R9 / ADR-5）——两处默认值必须一致。
+  // [26][27] Display grain. Amount 0..100 blends a filtered particle residual
+  // into Lab lightness. Size 20..6400 controls artistic coarseness.
   float grain_amount = 0.0f;  // 26
   float grain_size = 400.0f;  // 27
   // M3 色彩内核：基准影调强度（0 = 恒等/旧行为，1 = 完整基准 S 曲线）。
@@ -423,12 +416,10 @@ struct FilmParams {
   //   · 层间效应 = 增益 1.0 ⇒ 恒等（乘 1）；
   //   · 颗粒调制 [60][61] 在 [26] amount = 0（整段旁路）时不可达。
   // 逐项语义/算法/取值范围见 docs/reports/editor-E4-film-params-DESIGN.md §2.3 与 §3。
-  // [60] 颗粒密度调制的相纸响应 `midtones_bias`（%，0..100）：控制调制曲线两端
-  //      falloff 的强度（0 = 平坦无衰减，100 = darktable 默认）。默认 100 = 原版。
+  // [60] Optional end-tone attenuation, 0=none, 100=4*p*(1-p).
   float grain_midtone_bias = 100.0f;  // 60
-  // [61] 密度调制曲线的亮度枢轴（0..1）：0 = darktable 原版逐位不变；
-  //      >0 把调制峰值移向暗部（调研要求"负片暗部颗粒重"的承载维度）。
-  //      默认 0 = 不改变参考实现行为（A/B 通路纪律）。
+  // [61] Moves the attenuation peak toward shadows: p=L^(1/(1+3*pivot)).
+  // Density itself always follows the current styled image's Lab L.
   float grain_pivot = 0.0f;    // 61
   // [62..65] halation（光晕，E4-6）。落在 kFsFilm 后 / kFsOut 前（线性显示域）：
   //   [62] 强度 0..1：**0 = 整链旁路**（默认，无效果）；>0 = 叠加量。
@@ -440,13 +431,12 @@ struct FilmParams {
   float halation_threshold = 0.80f; // 63
   float halation_radius = 0.45f;    // 64
   float halation_warmth = 0.40f;    // 65
-  // [66..68] 暗角（vignette，E4-2）。kFsOut 内、OETF 后 / LUT 前，sRGB 显示域乘法：
-  //   [66] 强度（−1..0，负 = 乘法衰减）：**0 = 关**（默认，整段跳过 ⇒ 零成本）。
-  //   [67] falloff 起点（%，0..200）：80 = darktable `scale` 默认；[66] = 0 时不可达。
-  //   [68] falloff 宽度（%，0..200）：50 = darktable `falloff_scale` 默认；同上不可达。
+  // [66..68] Optical vignette: neutral cos^4 attenuation in linear display RGB.
+  // Strength sets corner loss from 0 to 3 stops. Radius protects the centre,
+  // and feather controls how gradually the transmission reaches the corner.
   float vignette_strength = 0.0f;  // 66
-  float vignette_radius = 80.0f;   // 67
-  float vignette_feather = 50.0f;  // 68
+  float vignette_radius = 0.0f;   // 67
+  float vignette_feather = 130.0f;  // 68
   // [69..77] 层间效应（interlayer，E4-5）：kFsFilm 内、分区饱和之前的**乘法通道增益**，
   // 按亮度分三区（暗部/中间调/高光）× 三通道。**1.0 = 恒等**（默认，无效果）；
   // 与 [20..22] 分区饱和的区别：后者只能沿"向 luma 收敛"一条轴移动，无法表达

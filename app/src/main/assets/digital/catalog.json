@@ -1,0 +1,11 @@
+{
+  "schema": 1,
+  "profiles": [
+    {
+      "id": "leica_m9",
+      "name": "徕卡 M9",
+      "asset": "leica-m9.fkd",
+      "sha256": "81b0246a38b82d8f6c09f04fb1669a937dc51b64ab81d4637b1670608efa32fb"
+    }
+  ]
+}

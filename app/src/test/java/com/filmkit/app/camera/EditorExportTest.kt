@@ -131,7 +131,7 @@ class EditorExportTest {
         // 用户把暗角半径拖走再拖回 0.8（= 80%）：vigRadiusSlot(0.8f) = 80.0000011920929，
         // 与基线里的 80.0 **不相等** ⇒ 用 `==` 比较会误判成"有修改"（白渲染 + 白编码一次）。
         val base = openBaseline()
-        assertEquals(80.0, base[67], 0.0)
+        base[67] = 80.0  // exercise a non-default fractional Float round trip
         val cur = base.copyOf()
         cur[67] = vigRadiusSlot(0.8f)
         assertNotEquals("前提：Float 往返确实不精确相等", base[67], cur[67])

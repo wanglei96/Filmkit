@@ -1,0 +1,134 @@
+{
+  "schema_version": 1,
+  "model": "MediaPipe Object Detector EfficientDet Lite0",
+  "file": "efficientdet_lite0.tflite",
+  "precision": "float32",
+  "version": 1,
+  "url": "https://storage.googleapis.com/mediapipe-models/object_detector/efficientdet_lite0/float32/1/efficientdet_lite0.tflite",
+  "sha256": "40338edf5ec70d43e318b0a716a84d4564cd1802759a7a07170c7e43796dbf58",
+  "size_bytes": 13836895,
+  "gcs_generation": "1682636012161435",
+  "gcs_md5": "ymabHfDr6add3N5X/geg0A==",
+  "labels": {
+    "source": "embedded ZIP",
+    "file": "labels.txt",
+    "count": 90,
+    "class_index": "zero-based embedded label index, including ??? placeholders"
+  },
+  "input": {
+    "shape": [
+      1,
+      320,
+      320,
+      3
+    ],
+    "dtype": "float32",
+    "color": "RGB",
+    "layout": "NHWC",
+    "normalization": {
+      "mean": [
+        127.5
+      ],
+      "std": [
+        127.5
+      ]
+    },
+    "resize": "MediaPipe OpenCV CPU full-image warp, INTER_LINEAR, BORDER_REPLICATE",
+    "keep_aspect_ratio": false,
+    "orientation": "caller-supplied upright/mirrored Bitmap"
+  },
+  "outputs": {
+    "score": {
+      "index": 0,
+      "shape": [
+        1,
+        19206,
+        90
+      ],
+      "producer_builtin_code": 14,
+      "producer": "LOGISTIC"
+    },
+    "location": {
+      "index": 1,
+      "shape": [
+        1,
+        19206,
+        4
+      ]
+    }
+  },
+  "decoder": {
+    "anchors": "19206 fixed anchors read from embedded detector metadata",
+    "box_format": "YXHW",
+    "x_scale": 1.0,
+    "y_scale": 1.0,
+    "w_scale": 1.0,
+    "h_scale": 1.0,
+    "apply_exponential_on_box_size": true,
+    "sigmoid_score": false,
+    "score_producer": "LOGISTIC",
+    "class_selection": "highest-scoring class per anchor",
+    "nms": "DEFAULT class-agnostic IoU",
+    "iou_threshold": 0.3,
+    "max_results": -1,
+    "bounds": "normalized full Bitmap bounds clipped to [0,1] after raw-box NMS",
+    "empty_intersection": "zero-area clipped bounds removed"
+  },
+  "defaults": {
+    "cpu_threads": 2,
+    "score_threshold": 0.5,
+    "xnnpack": true
+  },
+  "implementation": {
+    "file": "app/src/main/java/com/filmkit/app/composition/CompositionSubjectDetector.kt",
+    "sha256": "a4446af42297d8403bb2aa6c0a65820d4d01249357c6fcd24a78b1bdb9f0eb97",
+    "mediapipe_source_commit": "878e3e0e706bed2eb44821141fda8da65b871b89",
+    "accepted_model_sha256": "40338edf5ec70d43e318b0a716a84d4564cd1802759a7a07170c7e43796dbf58"
+  },
+  "license": {
+    "source_spdx": "Apache-2.0",
+    "model_spdx": null,
+    "model_license_status": "exact_weight_primary_source_grant_unconfirmed",
+    "embedded_model_license": null,
+    "evidence": "ModelMetadata.license is empty and retained GCS object metadata has no license field. Source Apache-2.0 licenses are retained. A direct primary-source standalone license grant for these exact FP32 weights remains unconfirmed.",
+    "files": [
+      "subject-detector-LICENSE.txt",
+      "subject-detector-AutoML-LICENSE.txt",
+      "subject-detector-NOTICE.txt"
+    ],
+    "source_urls": [
+      "https://github.com/google-ai-edge/mediapipe/blob/878e3e0e706bed2eb44821141fda8da65b871b89/LICENSE",
+      "https://github.com/google/automl/blob/master/LICENSE"
+    ]
+  },
+  "variants": [
+    {
+      "precision": "float32",
+      "version": 1,
+      "url": "https://storage.googleapis.com/mediapipe-models/object_detector/efficientdet_lite0/float32/1/efficientdet_lite0.tflite",
+      "tested": true
+    },
+    {
+      "precision": "float16",
+      "version": 1,
+      "url": "https://storage.googleapis.com/mediapipe-models/object_detector/efficientdet_lite0/float16/1/efficientdet_lite0.tflite",
+      "tested": false
+    },
+    {
+      "precision": "int8",
+      "version": 1,
+      "url": "https://storage.googleapis.com/mediapipe-models/object_detector/efficientdet_lite0/int8/1/efficientdet_lite0.tflite",
+      "tested": false
+    }
+  ],
+  "production_compatibility": "Only the pinned FP32 artifact is accepted. FP16 and INT8 need independent tensor/metadata validation.",
+  "validation": {
+    "date": "2026-12-01",
+    "case_count": 10,
+    "measured_calls": 50,
+    "reference": "Official-source NumPy decoder/NMS and OpenCV 4.10 CPU preprocessing",
+    "artifact": "test_temp/ai-composition-20261201/subject-detector/validation.json",
+    "max_input_abs_error": 1.1920928955078125e-07,
+    "max_decode_abs_error": 2.871322635211726e-08
+  }
+}

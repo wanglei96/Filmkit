@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.SharedPreferences
 import com.filmkit.app.EngineBridge
 import com.filmkit.app.kv
+import com.filmkit.app.ui.ENGINE_SLOT
 
 /**
  * 内置胶片预设包（P-2b）：`assets/presets/builtin.json`，随包分发、**只读**（用户不可删改，
@@ -40,6 +41,7 @@ internal object BuiltinPresets {
 
     /** assets 内路径（与源码树 `app/src/main/assets/presets/builtin.json` 对应） */
     const val ASSET_PATH = "presets/builtin.json"
+    internal const val CAMERA_ASSET_PATH = "presets/camera.json"
 
     /**
      * 纯函数：内置预设 JSON → 预设列表（**无 Android 依赖** ⇒ JVM 单测直接喂字符串）。
@@ -60,17 +62,19 @@ internal object BuiltinPresets {
      *
      * 失败路径全部**降级为空列表 + 一条 WARN 日志**（事件名 `preset.builtin_*`），
      * 绝不抛：内置包坏掉是"少三条预设"，不该让拍照页 / 查看页 / 编辑器崩掉或空手而归 ——
-     * [all] 仍会返回用户自己的预设。
+     * 预设库仍会返回用户自己的预设。
      *
      * 记日志的两个时机不同，别合并：`builtin_load_failed` = 资产读不出来（包坏了）；
      * `builtin_skipped` = 读出来了但有条目/槽被解析器拒绝（数据与代码版本不匹配）——
      * 后者是**内置包自己写错**的信号，必须能在诊断日志里看见，而不是静默少一条。
      */
-    fun load(context: Context): List<EditorPreset> {
+    fun load(context: Context): List<EditorPreset> = load(context, ASSET_PATH)
+
+    private fun load(context: Context, asset: String): List<EditorPreset> {
         val json = try {
-            context.assets.open(ASSET_PATH).bufferedReader(Charsets.UTF_8).use { it.readText() }
+            context.assets.open(asset).bufferedReader(Charsets.UTF_8).use { it.readText() }
         } catch (t: Throwable) {
-            log("preset.builtin_load_failed", "why" to "读取 $ASSET_PATH 失败：${t.message}")
+            log("preset.builtin_load_failed", "why" to "读取 $asset 失败：${t.message}")
             return emptyList()
         }
         val res = presetsFromJson(json)
@@ -82,50 +86,32 @@ internal object BuiltinPresets {
             )
         }
         if (res.presets.isEmpty()) {
-            log("preset.builtin_empty", "asset" to ASSET_PATH, "chars" to json.length)
+            log("preset.builtin_empty", "asset" to asset, "chars" to json.length)
             return emptyList()
         }
         return res.presets
     }
 
-    /**
-     * 完整预设列表 = **用户预设（在前）+ 内置预设（在后）**。
-     *
-     * 顺序的理由：用户自己存的更常用（最近保存的在最前，见 [PresetStore.upsert]），
-     * 内置包是"打底"的只读内容。分组 / 收藏置顶是 UI 层的排序，不在这里做
-     *（数据层给稳定顺序，UI 给呈现顺序 —— 两处各排一次必然出现"同一个列表两种顺序"）。
-     *
-     * ★ **内置包坏掉不能连累用户数据**：[load] 已保证不抛且失败返回空列表 ⇒ 这里的 `+`
-     * 永远能返回用户预设。
-     *
-     * ★ **这是三处列表（拍照 / 查看页 / 编辑器）唯一的数据源入口**（P-2c）：任何一处直接写
-     * `PresetStore.load(prefs)` 都会让内置三条在界面上消失 —— 那是本卡修掉的原始缺陷。
-     */
-    fun all(context: Context, prefs: SharedPreferences): List<EditorPreset> =
-        mergePresets(
-            PresetStore.load(prefs),
-            applyBuiltinOverrides(load(context), BuiltinOverrides.load(prefs)),
-        )
+    fun forCamera(context: Context, prefs: SharedPreferences): List<EditorPreset> =
+        cameraList(load(context), load(context, CAMERA_ASSET_PATH), prefs)
 
-    /**
-     * ★ 2026-11-13：**拍照界面用的列表** = 标准（首项）+ 用户预设 + 内置，**全部走覆盖层**。
-     *
-     * 为什么「标准」必须在这里：[CAMERA_STANDARD_PRESET] **不来自 `builtin.json`**，是硬编码的
-     * 出厂定义（`CameraPresetApply.kt`）。旧实现让 [all] 不带它、由 UI 自己 `listOf(标准) + presets`
-     * 补首项 ⇒ 用户对「标准」的修改确实写进了 [BuiltinOverrides]（日志 `slots=2`），但
-     * [applyBuiltinOverrides] 的出厂列表里没有这个 id（KDoc 最后一句"覆盖表里有、出厂列表里
-     * 没有的 id ⇒ 忽略"）⇒ **杀进程重开就还原**。真机 2026-11-13：改引擎 + 自动白点，保存后
-     * `save_slots` 落了 2 个槽，紧接着 `save_full` 的 `target.slots=0`（列表里查不到 ⇒ 回落打开
-     * 时的空对象），界面与画面全回默认。
-     *
-     * 不把标准并进 [all] 的原因：编辑器的预设列表是"可套用到照片的配方"集合，多一条不可删除
-     * 的空配方会污染那两处（编辑器 / 查看页 / 设置页都读 [all]）。
-     */
-    fun forCamera(context: Context, prefs: SharedPreferences): List<EditorPreset> {
-        val overrides = BuiltinOverrides.load(prefs)
-        val standard = applyBuiltinOverrides(listOf(CAMERA_STANDARD_PRESET), overrides).first()
-        return listOf(standard) +
-            mergePresets(PresetStore.load(prefs), applyBuiltinOverrides(load(context), overrides))
+    fun forGallery(context: Context, prefs: SharedPreferences): GalleryPresetList {
+        val shared = load(context)
+        return galleryPresetList(cameraList(shared, load(context, CAMERA_ASSET_PATH), prefs), shared)
+    }
+
+    private fun cameraList(
+        shared: List<EditorPreset>,
+        variants: List<EditorPreset>,
+        prefs: SharedPreferences,
+    ): List<EditorPreset> {
+        val camera = variants.associateBy { it.id }
+        val factory = shared.map { camera[it.id] ?: it } +
+            camera.values.filter { variant -> shared.none { it.id == variant.id } }
+        val overrides = BuiltinOverrides.loadForCamera(prefs, factory)
+        val standard = applyBuiltinOverrides(listOf(CAMERA_STANDARD_PRESET), overrides)
+        val presets = standard + mergeCameraPresets(PresetStore.load(prefs), applyBuiltinOverrides(factory, overrides))
+        return orderPresets(presets, PresetOrder.load(prefs))
     }
 
     /** 诊断日志（与 [PresetStore] 同一出口：`nativeAppendLog` 的 `app` 模块）。 */
@@ -180,6 +166,25 @@ internal object BuiltinOverrides {
         return res.presets.associateBy { it.id }
     }
 
+    internal const val M9_DIGITAL_MIGRATION_KEY = "builtin_m9_digital_migrated_v1"
+
+    /** Run before resolving the selected preset. One atomic edit also protects later manual choices. */
+    fun loadForCamera(prefs: SharedPreferences, factory: List<EditorPreset>): Map<String, EditorPreset> {
+        val saved = load(prefs)
+        if (prefs.getBoolean(M9_DIGITAL_MIGRATION_KEY, false)) return saved
+        val m9 = factory.firstOrNull {
+            it.id == "builtin_leica_m9" && it.source == PRESET_SOURCE_BUILTIN &&
+                it.slots[ENGINE_SLOT] == EngineScope.DIGITAL_SLOT.toDouble()
+        } ?: return saved
+        val next = saved.toMutableMap()
+        saved[m9.id]?.let { next[m9.id] = migrateUnchangedM9Override(it, m9) }
+        prefs.edit().apply {
+            if (next != saved) putString(KEY, presetsToJson(next.values.toList()))
+            putBoolean(M9_DIGITAL_MIGRATION_KEY, true)
+        }.apply()
+        return next
+    }
+
     /** 写入 / 覆盖一条（新的放最前，与 [PresetStore.upsert] 同一顺序纪律）。 */
     fun save(prefs: SharedPreferences, p: EditorPreset) {
         val next = listOf(p) + load(prefs).values.filter { it.id != p.id }
@@ -217,11 +222,39 @@ internal fun applyBuiltinOverrides(
         lutId = o.lutId,
         lutStrength = o.lutStrength,
         favorite = o.favorite,
+        note = o.note,
+        capture = o.capture,
+    )
+}
+
+/** An old full-record override may contain only a rename/favorite/capture-mode edit. */
+internal fun migrateUnchangedM9Override(saved: EditorPreset, factory: EditorPreset): EditorPreset {
+    if (factory.id != "builtin_leica_m9" || factory.source != PRESET_SOURCE_BUILTIN ||
+        saved.id != factory.id || saved.source != PRESET_SOURCE_BUILTIN ||
+        factory.slots[ENGINE_SLOT] != EngineScope.DIGITAL_SLOT.toDouble()) return saved
+    // Freeze the shipped 0.15.18 recipe here, independently of future settings defaults.
+    val oldSpectral = SpektrafilmSettings(
+        film = "filmkit_leica_m9", paper = "", grain = false, grainArea = 0.45,
+        grainBlur = 0.8, halation = 0.5, scatter = 0.5, dir = 1.0, printEv = 0.0,
+        scanBlur = 0.0, unsharpRadius = 0.7, unsharpAmount = 0.35, formatMm = 35.0,
+    )
+    val oldParams = cameraPresetParams(factory.copy(slots = mapOf(ENGINE_SLOT to 2.0, 0 to -0.45)))
+    val savedSpectral = saved.capture.spectral ?: return saved
+    if (savedSpectral.film != oldSpectral.film || savedSpectral.paper != oldSpectral.paper ||
+        !paramsUnchanged(savedSpectral.nativeOptions(), oldSpectral.nativeOptions()) ||
+        saved.capture.digital != null || saved.lutId != null ||
+        !paramsUnchanged(cameraPresetParams(saved), oldParams)) return saved
+    // Adopt factory exposure compensation along with the digital engine/profile.
+    return saved.copy(
+        slots = factory.slots,
+        lutId = factory.lutId,
+        lutStrength = factory.lutStrength,
+        capture = saved.capture.copy(spectral = null, digital = factory.capture.digital),
     )
 }
 
 /**
- * 合并两个列表（[BuiltinPresets.all] 的纯内核，JVM 单测直接驱动）：**用户在前 + 内置在后**，
+ * 合并两个列表（JVM 单测直接驱动）：**用户在前 + 内置在后**，
  * 且 **id 全局唯一**（先到者胜 ⇒ 用户那份留下）。
  *
  * 为什么要去重（不是洁癖）：id 是 UI 的**唯一判据** —— 列表 `key = { it.id }`（Compose 的
@@ -252,3 +285,15 @@ internal fun mergePresets(
  * `applyBuiltinOverrides` 靠它（经 `source`）保证覆盖层改不出可删除的内置。
  */
 internal fun presetDeletable(p: EditorPreset): Boolean = p.source != PRESET_SOURCE_BUILTIN
+
+
+/** Migrate stored built-in M9 copies to today's factory, respecting its explicit override. */
+internal fun mergeCameraPresets(stored: List<EditorPreset>, builtin: List<EditorPreset>): List<EditorPreset> {
+    val current = builtin.associateBy { it.id }
+    val normalized = stored.map { preset ->
+        if (preset.source == PRESET_SOURCE_BUILTIN && preset.id == "builtin_leica_m9") {
+            current[preset.id] ?: preset
+        } else preset
+    }
+    return mergePresets(normalized, builtin)
+}

@@ -4,10 +4,42 @@ import contextlib
 import hashlib
 import io
 import json
+import math
 from pathlib import Path
+import struct
 import sys
 
 import importlib.util
+
+
+def append_scan_look(output, entries, look, film, film_name, scan_name):
+    source = Path(__file__).with_name('preset-exp') / (look + '.json')
+    fit = json.loads(source.read_text())
+    base = next(entry for entry in entries if entry['id'] == fit['base'])
+    profile = bytearray((output / base['asset']).read_bytes())
+    if struct.unpack_from('<II', profile) != (0x534b4231, 3):
+        raise ValueError(f'{look} requires a v3 base profile')
+    if 'scan_lut' in fit:
+        lut = fit['scan_lut']
+        side, values = lut['side'], lut['values']
+        if type(side) is not int or not 2 <= side <= 65 or len(values) != side ** 3:
+            raise ValueError('invalid scan LUT side or size')
+        struct.pack_into('<I', profile, 4, 5)
+        profile.extend(struct.pack('<I', side))
+        for rgb in values:
+            if len(rgb) != 3 or any(not math.isfinite(c) or not 0 <= c <= 1 for c in rgb):
+                raise ValueError('invalid scan LUT RGB value')
+            profile.extend(struct.pack('<3d', *rgb))
+    else:
+        coefficients = sum((fit[k] for k in ('hue_turn', 'log_chroma_ratio', 'tone_input', 'tone_output')), [])
+        struct.pack_into('<I', profile, 4, 4)
+        profile.extend(struct.pack('<42d', *coefficients))
+    key = film + '--' + (base['paper'] or 'direct')
+    asset = output / (key + '.skp')
+    asset.write_bytes(profile)
+    entries.append(dict(base, id=key, film=film, filmName=film_name,
+                        scanName=scan_name, outputLook=look,
+                        base=base['id'], asset=asset.name, sha256=hashlib.sha256(profile).hexdigest()))
 
 
 def main():
@@ -46,6 +78,12 @@ def main():
                                 asset=path.name, sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
                                 response=response.name, responseSha256=hashlib.sha256(response.read_bytes()).hexdigest()))
             print(key, flush=True)
+    append_scan_look(args.output, entries, 'ricoh-negative', 'filmkit_ricoh_negative',
+                     '理光负片', 'Provia 100F 直扫 · 理光负片校准')
+    append_scan_look(args.output, entries, 'leica-m9', 'filmkit_leica_m9',
+                     '徕卡一瞬', 'M9 原厂 Normal · Ektachrome 100 直扫')
+    append_scan_look(args.output, entries, 'ricoh-positive', 'filmkit_ricoh_positive',
+                     '理光正片', 'Provia 100F 直扫 · 理光正片校准')
     manifest = dict(schema=3, upstream='3bb2c2d2801ff68b92019cf1dbcbb133d60832bc',
                     author='Andrea Volpato', license='CC BY-SA 4.0',
                     modification='FP64 runtime recipe export; shared per-stock Hanatos response; no image pixels',

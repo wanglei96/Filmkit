@@ -174,6 +174,13 @@ object EngineBridge {
         film: DoubleArray,
     ): ByteArray?
 
+    external fun nativePresentRawPreview(
+        raw: ByteBuffer, width: Int, height: Int, rowStridePx: Int,
+        cfa: Int, black: FloatArray, white: Int, neutral: FloatArray, ccm: FloatArray?,
+        lsc: FloatArray?, lscCols: Int, lscRows: Int, rotation: Int, zoom: Float, mirror: Boolean,
+        film: DoubleArray, profile: ByteArray, response: ByteArray, options: DoubleArray,
+    ): Boolean
+
     /**
      * 静拍 RAW（M2-3）：u16 Bayer → 黑阶扣除 → 白阶归一 → WB（asShotNeutral 倒数）
      * → demosaic → CCM → 胶片链 → 读回 RGBA（旋转后尺寸）。

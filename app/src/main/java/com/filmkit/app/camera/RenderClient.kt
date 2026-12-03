@@ -19,7 +19,7 @@ import java.util.concurrent.atomic.AtomicLong
 class RenderClient {
 
     private var thread: HandlerThread? = null
-    private var handler: Handler? = null
+    @Volatile private var handler: Handler? = null
     private var callbackThread: HandlerThread? = null
     var frameCallbackHandler: Handler? = null
         private set
@@ -171,6 +171,8 @@ class RenderClient {
         rotation: Int,
         film: () -> DoubleArray,
         fillTest: Boolean,
+        showOriginal: () -> Boolean = { true },
+        onPresented: () -> Unit = {},
     ) {
         val h = handler
         if (h == null) {
@@ -221,10 +223,13 @@ class RenderClient {
                     if (lastFrameNs != 0L && textureNs == lastTextureNs) return
                     st.getTransformMatrix(stMat)
                     val params = film() // Mutable film state stays on FilmRender.
+                    if (!showOriginal()) return
                     val submitNs = android.os.SystemClock.elapsedRealtimeNanos()
-                    EngineBridge.nativeEngineSubmitST(
+                    val presented = EngineBridge.nativeEngineSubmitST(
                         stMat, srcW, srcH, rotation, params, fillTest,
                     )
+                    if (!presented) return
+                    onPresented()
                     recordFrameTiming(queuedNs, startNs, updateNs, submitNs,
                         android.os.SystemClock.elapsedRealtimeNanos(), textureNs)
                     val now = android.os.SystemClock.elapsedRealtime()
@@ -315,7 +320,17 @@ class RenderClient {
 
     /** 拍照读回后的统计辅助（帧计数/尺寸），供 UI 轮询。 */
     fun post(r: Runnable) {
-        handler?.post(r)
+        tryPost(r)
+    }
+
+    fun tryPost(r: Runnable): Boolean = handler?.post(r) == true
+
+    fun postDelayed(r: Runnable, delayMs: Long) {
+        handler?.postDelayed(r, delayMs)
+    }
+
+    fun removeCallbacks(r: Runnable) {
+        handler?.removeCallbacks(r)
     }
 
     /**
@@ -403,6 +418,8 @@ class RenderClient {
         val lscRows: Int = 1,
         // true = ccm 来自 characteristics 自建标准链（DNG 路径）；false = HAL CCM
         val ccmStd: Boolean = false,
+        val sceneWhiteXy: DoubleArray? = null,
+        val sensorIso: Int = 0,
     )
 
     /** 静拍 RAW（buffer 语义，v0.10.93 改造）：u16 Bayer 已由调用方拷出并 close
@@ -415,7 +432,7 @@ class RenderClient {
         meta: RawFrameMeta, rotation: Int, film: DoubleArray,
         demosaic: Int, noiseStrength: Float, nnDn: Boolean,
         tenBit: Boolean = false,
-        spectral: SpektrafilmCapture? = null,
+        spectral: CameraRenderCapture? = null,
         onDone: (ByteArray?, Int, Int) -> Unit,
     ) {
         val h = handler
@@ -434,7 +451,7 @@ class RenderClient {
                     buf, width, height, rowStridePx,
                     meta.cfa, meta.blackPhase, meta.whiteLevel,
                     meta.neutral[0], meta.neutral[1], meta.neutral[2],
-                    meta.ccm, meta.lsc, meta.lscCols, meta.lscRows,
+                    spectral?.inputColorMatrix(meta.ccm) ?: meta.ccm, meta.lsc, meta.lscCols, meta.lscRows,
                     rotation, demosaic, noiseStrength, meta.noiseModel,
                     meta.noiseSigma, nnDn, film, useStill = false, tenBit = tenBit,
                     spectralProfile = spectral?.profile, spectralResponse = spectral?.response,
@@ -487,7 +504,7 @@ class RenderClient {
         hdrEv: FloatArray? = null,
         hdrGainArr: FloatArray? = null,
         hdrHighIdx: Int = -1,
-        spectral: SpektrafilmCapture? = null,
+        spectral: CameraRenderCapture? = null,
         onDone: (ByteArray?, Int, Int) -> Unit,
     ) {
         val h = handler
@@ -508,7 +525,7 @@ class RenderClient {
                     width, height,
                     meta.cfa, meta.blackPhase, meta.whiteLevel,
                     meta.neutral[0], meta.neutral[1], meta.neutral[2],
-                    meta.ccm, meta.lsc, meta.lscCols, meta.lscRows,
+                    spectral?.inputColorMatrix(meta.ccm) ?: meta.ccm, meta.lsc, meta.lscCols, meta.lscRows,
                     rotation, demosaic, noiseStrength, meta.noiseModel,
                     meta.noiseSigma, refNoiseScale, useDft, alignL1, alignAb, p0Sub,
                     nnDn, shortRatio = shortRatio, shortSat = shortSat,

@@ -271,16 +271,16 @@ internal fun vigStrengthUi(slot: Double): Float =
 /** UI 暗角半径（0..2 = 显示 0..200%）→ 槽位 [67]（0..200）。 */
 internal fun vigRadiusSlot(ui: Float): Double = ui.coerceIn(0f, 2f).toDouble() * 100.0
 
-/** 槽位 [67] → UI 半径（0..2）。坏数据/越界回落到 darktable 默认 80% 对应的 0.8。 */
+/** 槽位 [67] → UI 半径（0..2）。非有限值回落到自然渐晕默认 0%。 */
 internal fun vigRadiusUi(slot: Double): Float =
-    if (!slot.isFinite()) 0.8f else (slot / 100.0).coerceIn(0.0, 2.0).toFloat()
+    if (!slot.isFinite()) 0f else (slot / 100.0).coerceIn(0.0, 2.0).toFloat()
 
 /** UI 暗角羽化（0..2 = 显示 0..200%）→ 槽位 [68]（0..200）。 */
 internal fun vigFeatherSlot(ui: Float): Double = ui.coerceIn(0f, 2f).toDouble() * 100.0
 
-/** 槽位 [68] → UI 羽化（0..2）。坏数据/越界回落到 darktable 默认 50% 对应的 0.5。 */
+/** 槽位 [68] → UI 羽化（0..2）。非有限值回落到自然渐晕默认 130%。 */
 internal fun vigFeatherUi(slot: Double): Float =
-    if (!slot.isFinite()) 0.5f else (slot / 100.0).coerceIn(0.0, 2.0).toFloat()
+    if (!slot.isFinite()) 1.3f else (slot / 100.0).coerceIn(0.0, 2.0).toFloat()
 
 /**
  * 光晕（halation `[62..65]`，E4-5）与柔光（soft glow `[95..97]`，SG-1）的 UI ↔ 槽位映射
@@ -2211,6 +2211,7 @@ internal data class EditorPreset(
     val slots: Map<Int, Double> = emptyMap(),
     val lutId: String? = null,
     val lutStrength: Double = 1.0,
+    val capture: CameraPresetCapture = CameraPresetCapture(),
 )
 
 /**
@@ -2513,6 +2514,7 @@ internal fun presetToJson(p: EditorPreset): String = buildString {
         append(",\"lut\":{\"id\":\"").append(jsonEscape(it))
             .append("\",\"strength\":").append(jsonNum(p.lutStrength)).append('}')
     }
+    if (!p.capture.isEmpty) append(",\"capture\":").append(p.capture.toJson())
     append('}')
 }
 
@@ -2657,6 +2659,7 @@ private fun parsePreset(v: Any?, why: (String) -> Unit): EditorPreset? {
         slots = slots,
         lutId = lutId,
         lutStrength = lutStrength,
+        capture = (o["capture"] as? Map<*, *>)?.let(CameraPresetCapture::fromJson) ?: CameraPresetCapture(),
     )
 }
 
@@ -2861,4 +2864,15 @@ private val KEEP_EXIF_TAGS = listOf(
     ExifInterface.TAG_EXPOSURE_PROGRAM,
     ExifInterface.TAG_FLASH,
     ExifInterface.TAG_SOFTWARE,
+)
+
+
+/** The profile is baked into source pixels. Retain its provenance while recording display edits. */
+internal fun editorExportSnapshot(
+    source: StillSnapshot?, params: DoubleArray, lutId: String, lutK: Double, timeMs: Long,
+    passthrough: Boolean = false,
+): StillSnapshot = (source ?: StillSnapshot(params, lutId, lutK)).copy(
+    params = params.copyOf(), lutId = lutId, lutK = lutK, timeMs = timeMs,
+    engineOptions = source?.engineOptions?.copyOf() ?: doubleArrayOf(),
+    hdrRequested = passthrough && source?.hdrRequested == true,
 )

@@ -3,6 +3,7 @@ package com.filmkit.app.ui
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -15,6 +16,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
@@ -45,11 +47,14 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.filmkit.app.camera.CAMERA_PATH_SLOTS
 import com.filmkit.app.camera.CAMERA_STANDARD_PRESET
+import com.filmkit.app.camera.CameraPresetCapture
 import com.filmkit.app.camera.EditorPreset
+import com.filmkit.app.camera.EngineScope
 import com.filmkit.app.camera.PARAM_EPS
 import com.filmkit.app.camera.PRESET_SOURCE_USER
 import com.filmkit.app.camera.cameraPresetParams
 import com.filmkit.app.camera.formatZero100
+import com.filmkit.app.camera.movePreset
 import com.filmkit.app.camera.pivotFraction
 import com.filmkit.app.camera.presetDeletable
 import com.filmkit.app.camera.presetId
@@ -300,9 +305,10 @@ internal data class CameraParamOverrides(
     val values: Map<Int, Double> = emptyMap(),
     /** ★ PS-3 P1：用户从这条预设里**移除**的字段（"未设置"的反向操作） */
     val removed: Set<Int> = emptySet(),
+    val capture: CameraPresetCapture? = null,
 ) {
     /** 有没有任何未保存的改动（UI 用它决定「保存到预设」是否可点 —— 没有改动就置灰，诚实）。 */
-    val isEmpty: Boolean get() = values.isEmpty() && removed.isEmpty()
+    val isEmpty: Boolean get() = values.isEmpty() && removed.isEmpty() && capture == null
 }
 
 /**
@@ -345,7 +351,7 @@ internal fun CameraParamOverrides?.afterEdit(
         if (abs(v - recipe[i]) > PARAM_EPS) values[i] = v else values.remove(i)
     }
     // 设过值的槽不再算"已移除"（用户刚刚把它加回来了）
-    return CameraParamOverrides(preset.id, values, removed0 - values.keys)
+    return CameraParamOverrides(preset.id, values, removed0 - values.keys, mine?.capture)
 }
 
 /**
@@ -532,7 +538,7 @@ internal class QuickLevelParam(
 //  ③ **暗角档位改用"引擎满量程"口径**（★ PS-9，用户 2026-10-12 真机实测："**暗角轻微和中等跟
 //     没有一样，强烈顶多算轻微**"）：旧档位 0.20 / 0.40 / 0.70 是按"内置的最近整值 + 0.2 步进"
 //     推出来的，**不是按引擎量程**——而引擎侧 `[66] ∈ [−1, 0]`（`vigStrengthSlot` 的 clamp、
-//     `FrameRenderer.cpp` 的 `clamp(p.vignette_strength, -1.0f, 0.0f)`），旧"强档"只用到量程的
+//     `FrameRenderer.cpp` 的 `bindVignette`），旧"强档"只用到量程的
 //     70%。更关键的是**暗角只在画面最外缘可见**：三条内置的 `vignette_radius` = 85 / 75 / 80
 //     （`builtin.json`）⇒ 衰减从 75%~85% 半径才开始，画面主体（vw ≈ 0）几乎看不出差别
 //     （`vw = clamp((cplen − radius/100) / feather, 0, 1)`，内置 feather = 48~55）。
@@ -670,8 +676,7 @@ internal data class PresetStripItem(
 /**
  * 横向条的内容与顺序（**纯函数**：UI 与单测读同一份判据，不在 Composable 里各拼一套）。
  *
- * @param presets 拍照页传 `BuiltinPresets.forCamera`（**含**首项「标准+覆盖」）；传不含标准的旧列表
- *   （编辑器 / 旧测试）时由本函数补在首项 —— 幂等，两种输入首项都是「标准」（P-2a 契约）
+ * @param presets 共享顺序（含标准及其覆盖）。只在旧列表缺少标准时才把它补到首位。
  * @param selectedId 当前生效的预设 id（选中态 = 强调色描边 + 底色）
  * @param builtinOverrides 内置覆盖表（判「已改」）
  */
@@ -680,9 +685,6 @@ internal fun presetStripItems(
     selectedId: String,
     builtinOverrides: Map<String, EditorPreset>,
 ): List<PresetStripItem> =
-    // ★ 2026-11-13：**幂等**。拍照页的数据源改成 `BuiltinPresets.forCamera`（标准也走覆盖层）
-    // 后，列表首项已经是「标准 + 用户覆盖」；这里再无条件 prepend 会出两条同 id（Compose
-    // LazyColumn 直接抛异常）。调用方传不含标准的列表（编辑器 / 旧测试）时行为不变。
     (if (presets.any { it.id == CAMERA_STANDARD_PRESET.id }) presets
     else listOf(CAMERA_STANDARD_PRESET) + presets).map { p ->
         PresetStripItem(
@@ -842,6 +844,7 @@ private val CamDisabledInk = FilmTheme.CreamDim.copy(alpha = 0.35f)
 internal fun CameraPresetTab(
     presets: List<EditorPreset>,
     selected: EditorPreset,
+    spectralTitle: String?,
     lutId: String?,
     lutStrength: Float,
     overrides: CameraParamOverrides?,
@@ -856,6 +859,7 @@ internal fun CameraPresetTab(
     onRename: (EditorPreset, String, String) -> Unit,
     onCopy: (EditorPreset) -> Unit,
     onDelete: (EditorPreset) -> Unit,
+    onReorder: (List<String>) -> Unit,
     /**
      * ★ PS-6a：「**完整参数 >**」—— 打开完整参数页（PS-6b 在 `CameraScreen` 里传实际实现）。
      * 默认空实现 ⇒ 本卡不依赖那一页，也不做它（两张卡只靠这一个回调对接）。
@@ -876,6 +880,7 @@ internal fun CameraPresetTab(
     val editorOpen = editorNew || editor != null
     var menuFor by remember { mutableStateOf<EditorPreset?>(null) }
     var pendingDelete by remember { mutableStateOf<EditorPreset?>(null) }
+    var orderOpen by remember { mutableStateOf(false) }
     /** 打开新建面板：**预填默认名**（用户不必先想名字，保存按钮一路可点） */
     fun openNew() {
         name = defaultPresetName(presets)
@@ -1060,12 +1065,16 @@ internal fun CameraPresetTab(
                     )
                     Spacer(Modifier.width(6.dp))
                 }
+                CamPresetActionButton("排序", enabled = presets.size > 1, onTap = { orderOpen = true })
+                Spacer(Modifier.width(6.dp))
                 CamPresetActionButton("完整参数 >", enabled = true, onTap = onOpenFullEdit)
             }
             // ③ 一行副标题（可选：分组 / 滤镜；没有真实信息 ⇒ 整行不渲染）
             // ★ PS-9：它是**名称行这块的一部分** ⇒ 用块内小间距（PS-8 的 2dp 让副标题贴着标题，
             // 用户截图里"副标题与滑杆"那一处正是这么挤出来的）。
-            presetSubtitleText(selected, selected.lutId?.let { id -> LutLibrary.byId(context, id)?.label })?.let { line ->
+            val lutLabel = selected.lutId?.let { LutLibrary.byId(context, it)?.label }
+            val subtitle = spectralTitle ?: presetSubtitleText(selected, lutLabel)
+            subtitle?.let { line ->
                 Text(
                     line,
                     color = FilmTheme.CreamDim,
@@ -1108,6 +1117,17 @@ internal fun CameraPresetTab(
                 }
             }
         }
+    }
+
+    if (orderOpen) {
+        PresetOrderDialog(
+            presets = presets,
+            onSave = { ids ->
+                onReorder(ids)
+                orderOpen = false
+            },
+            onDismiss = { orderOpen = false },
+        )
     }
 
     // 「⋯」操作菜单（显式入口）：不可用的项**置灰但保留在清单里**，底部一句实话。
@@ -1205,6 +1225,65 @@ internal fun CameraPresetTab(
             },
         )
     }
+}
+
+@Composable
+private fun PresetOrderDialog(
+    presets: List<EditorPreset>,
+    onSave: (List<String>) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val current = presets.map { it.id }
+    var ids by remember(current) { mutableStateOf(current) }
+    var selectedId by remember { mutableStateOf<String?>(null) }
+    val byId = presets.associateBy { it.id }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("调整预设顺序", fontFamily = FilmTheme.Serif) },
+        text = {
+            Column {
+                Text("点选一条，再点目标位置；也可以逐项上移或下移。", fontSize = 12.sp)
+                LazyColumn(Modifier.heightIn(max = 340.dp)) {
+                    items(ids, key = { it }) { id ->
+                        val index = ids.indexOf(id)
+                        val selected = id == selectedId
+                        Row(
+                            Modifier.fillMaxWidth()
+                                .background(if (selected) FilmTheme.ChipBorder else Color.Transparent),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                "${index + 1}. ${byId.getValue(id).name}",
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f).clickable {
+                                    val from = selectedId?.let(ids::indexOf) ?: -1
+                                    if (from < 0) {
+                                        selectedId = id
+                                    } else {
+                                        ids = movePreset(ids, from, index)
+                                        selectedId = null
+                                    }
+                                }.padding(vertical = 12.dp, horizontal = 4.dp),
+                            )
+                            TextButton(
+                                enabled = index > 0,
+                                onClick = { ids = movePreset(ids, index, index - 1) },
+                            ) { Text("上移", maxLines = 1) }
+                            TextButton(
+                                enabled = index < ids.lastIndex,
+                                onClick = { ids = movePreset(ids, index, index + 1) },
+                            ) { Text("下移", maxLines = 1) }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(enabled = ids != current, onClick = { onSave(ids) }) { Text("保存顺序") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
+    )
 }
 
 /** 编辑面板的单行输入（名称 / 分组）：自绘底 + 描边，颜色只用 FilmTheme 的既有 token */
@@ -1307,6 +1386,7 @@ private fun PresetQuickAdjustPanel(
     val context = LocalContext.current
     val prefs = remember(context) { context.getSharedPreferences("filmkit", 0) }
     val engineSlot = effectiveEngineSlotOf(prefs, presetEngineSlot)
+    if (EngineScope.usesRawProfile(engineSlot)) return
     Column(
         Modifier
             .fillMaxWidth()
@@ -1717,13 +1797,6 @@ private fun CameraPresetEditorPanel(
             CamPresetField(group, onGroup, "分组（可空）", Modifier.weight(1f))
         }
         // ③ 常用参数（★ PS-6a，与详情卡共用同一个组件）+ 逐项参数的入口（PS-6b 的完整参数页）
-        Text(
-            "拖动即时生效、未保存不写入预设 · 逐项参数（35 条）在「完整参数」里调",
-            color = FilmTheme.CreamDim,
-            fontSize = 10.sp,
-            maxLines = 2,
-            modifier = Modifier.padding(top = 5.dp),
-        )
         PresetQuickAdjustPanel(
             presetId = target.id,
             params = params,

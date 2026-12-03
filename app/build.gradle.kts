@@ -100,8 +100,8 @@ android {
         applicationId = "com.filmkit.app"
         minSdk = 26
         targetSdk = 36
-        versionCode = 855
-        versionName = "0.15.0"
+        versionCode = 893
+        versionName = "0.15.38"
         // 只打真机用的 arm64：CMake 有时会把 x86_64 也编进 jniLibs（产物不稳定），
         // 那会让 APK 平白多 5.4MB（v0.6.31 实测 33.6MB → 39.2MB）。
         ndk { abiFilters += "arm64-v8a" }
@@ -158,5 +158,6 @@ dependencies {
     implementation("org.tensorflow:tensorflow-lite:2.14.0")
     implementation("org.tensorflow:tensorflow-lite-gpu:2.14.0")
     implementation("org.tensorflow:tensorflow-lite-gpu-api:2.14.0")
+    implementation("org.opencv:opencv:4.12.0")
     testImplementation(libs.junit)
 }

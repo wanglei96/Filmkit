@@ -1,0 +1,48 @@
+{
+  "model": "GAIC journal multi-scale MobileNetV2, alignsize=9, reddim=8",
+  "upstream_commit": "344e86fb54b4b083d83c405aa63d7fbeeed4fcdc",
+  "upstream_url": "https://github.com/HuiZeng/Grid-Anchor-based-Image-Cropping-Pytorch",
+  "weights_url": "https://drive.google.com/file/d/1KWYQdL6R5hmOC9toTymbMORZDThpiEW4/view",
+  "weights_archive_member": "mobilenet_0.682_0.643_0.613_0.585_0.844_0.827_0.807_0.787_0.849_0.874.pth",
+  "weights_sha256": "dd649fdeac59bb586d9f47cbb2fd768584c8d943670247d035260ca8fa6f1d5e",
+  "precision": "float32",
+  "input": "RGB / 256, ImageNet mean/std, short edge 256, sides rounded to 32",
+  "alignment": "Author CPU forward kernels, 10x10 samples, 2x2 average pooling to 9x9",
+  "candidate_policy": "Same-visible-aspect subregions across reachable 1\u20134x zoom; complete-frame reference retained; independent target hypotheses with direct semantic accessory protection; identical pixel rectangles evaluated once with complete FP32 per-crop encoding",
+  "outputs": "Uncalibrated learned fixed-anchor scores for independently encoded pictures; baseline is the unzoomed picture through the same centered 11/12 ROI/RoD anchor",
+  "models": [
+    {
+      "file": "gaic_features.tflite",
+      "bytes": 7225572,
+      "sha256": "f2e8d219b465a24aba38ec67e99c1a518ae3d4386c11112d9776cc65d666dcb0",
+      "ops": [
+        "ADD",
+        "CONCATENATION",
+        "CONV_2D",
+        "DEPTHWISE_CONV_2D",
+        "FLOOR_DIV",
+        "MUL",
+        "PAD",
+        "RESIZE_BILINEAR",
+        "SHAPE",
+        "SLICE"
+      ]
+    },
+    {
+      "file": "gaic_scores.tflite",
+      "bytes": 4380728,
+      "sha256": "bf10818b800d0cc63d0cd3b9000daf96f617b88f62ae4085b35f14840c4cebec",
+      "ops": [
+        "CONV_2D",
+        "RESHAPE"
+      ]
+    }
+  ],
+  "license": "Upstream repository MIT license accompanies this asset. No separate weights license was present in the linked archive.",
+  "backbone_source": {
+    "url": "https://github.com/tonylins/pytorch-mobilenet-v2",
+    "license": "Apache-2.0",
+    "license_snapshot_commit": "99f213657e97de463c11c9e0eaca3bda598e8b3f"
+  },
+  "shared_feature_reference_sampler": "14 author generic same-aspect anchors, used by original operator/parity tools; production recommendations use independent region encodings"
+}

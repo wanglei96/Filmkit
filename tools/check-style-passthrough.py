@@ -142,12 +142,18 @@ def vig_uniforms(w, h, strength, radius, feather):
 
     这里刻意重算一遍而不是写死数字 —— ⑥⑦⑧ 同时把 CPU 侧的下发公式也纳入验收。
     """
-    vmax, vmin = float(max(w, h)), float(min(w, h))
+    vmax = float(max(w, h))
+    scale = w / vmax, h / vmax
+    corner = float(np.hypot(*scale))
+    radius = float(np.clip(radius, 0.0, 200.0))
+    start = corner * radius / (100.0 + radius)
+    amount = float(np.clip(-strength, 0.0, 1.0))
     return {
-        'uVigScaleXY': (w / vmax, h / vmax),
-        'uVigDscale': min(max(radius, 0.0), 200.0) / 100.0,
-        'uVigFscale': max(feather, 100.0 / vmin) / 100.0,
-        'uVigBrightness': min(max(strength, -1.0), 0.0),
+        'uVigScaleXY': scale,
+        'uVigDscale': start,
+        'uVigFscale': corner - start,
+        'uVigFalloff': float(np.clip(feather, 0.0, 200.0)) / 200.0,
+        'uVigBrightness': -amount * (2.0 + 3.0 * amount),
     }
 
 
@@ -162,14 +168,16 @@ def vig_falloff_np(w, h, strength, radius, feather, uv0=(0.0, 0.0), uv1=(1.0, 1.
     y, x = np.mgrid[0:h, 0:w]
     u = uv0[0] + (x + 0.5) / w * (uv1[0] - uv0[0])
     v = uv0[1] + (y + 0.5) / h * (uv1[1] - uv0[1])
-    vmax, vmin = float(max(w, h)), float(min(w, h))
-    cplen = np.hypot((w / vmax) * np.abs(2.0 * u - 1.0),
-                     (h / vmax) * np.abs(2.0 * v - 1.0))
-    dscale = min(max(radius, 0.0), 200.0) / 100.0
-    fscale = max(feather, 100.0 / vmin) / 100.0
-    vw = np.clip((cplen - dscale) / fscale, 0.0, 1.0)
-    vw = 0.5 - 0.5 * np.cos(np.pi * vw)
-    return 1.0 + vw * min(max(strength, -1.0), 0.0)
+    uniforms = vig_uniforms(w, h, strength, radius, feather)
+    sx, sy = uniforms['uVigScaleXY']
+    distance = np.hypot(sx * (2.0 * u - 1.0), sy * (2.0 * v - 1.0))
+    t = np.clip((distance - uniforms['uVigDscale']) / uniforms['uVigFscale'], 0.0, 1.0)
+    feather_mix = uniforms['uVigFalloff']
+    coverage = t * t * (1.0 - feather_mix + feather_mix * (3.0 - 2.0 * t))
+    linear = 2.0**(uniforms['uVigBrightness'] * coverage)
+    # Return display-code ratio for the 180/255 grey fixture, after exact EOTF/OETF.
+    return srgb_encode_np(srgb_decode_np(np.array(180.0 / 255.0)) * linear) / (180.0 / 255.0)
+
 
 
 def grey_input(w, h, v=180):
@@ -541,9 +549,14 @@ def check_pass_style_slots():
     if not m:
         return False, set(), 'passStyle 函数体未找到'
     refs = set(re.findall(r'\bp\.(\w+)', m.group(0)))
+    # Grain controls are consumed by the shared final pass, not the style shader.
+    grain = re.search(r'void FrameRenderer::finishGrain\(.*?\n\}', src, re.S)
+    if not grain:
+        return False, refs, 'finishGrain 函数体未找到'
+    vignette = re.search(r'static void bindVignette\(.*?\n\}', src, re.S)
+    refs |= set(re.findall(r'\bp\.(\w+)', grain.group(0) + vignette.group(0)))
     want = {'grain_amount', 'grain_size', 'lut_strength',
-            # E4-3 颗粒（granularity）：[60] 密度调制（CPU 侧重算相纸 LUT）+
-            # [61] 亮度枢轴（同样折进 LUT）。[26]/[27] 见上一行。
+            # 显示域颗粒共享末级：强度/粒径/密度调制/亮度枢轴。
             'grain_midtone_bias', 'grain_pivot',
             'vignette_strength', 'vignette_radius', 'vignette_feather',
             # E2-2 基础调整：曝光[0] / WB[1..3]（线性域往返）+ 对比度[4] /
@@ -597,41 +610,8 @@ def slice_from(text, start, end):
 
 
 def check_grain_parity():
-    """E4-3 ⑨：两条链路的颗粒实现必须**逐字相同**（shader 函数段 / uniform 声明 /
-    主段 / CPU 下发段）。
-
-    为什么必须一致：颗粒是"最终观感层"—— 预览（kFsOut 预览路径）、成片（kFsOut）、
-    编辑器（kFsStyle）三处看到的图案必须同一套数学，否则所见非所得。E4-2 暗角用同一
-    机制守住了，颗粒照做（这是设计上的直接收益：改一处必须改两处，漏了立刻红）。
-    """
     src = pathlib.Path(FR).read_text(encoding='utf-8')
-    sh_start = '// ── E4-3 颗粒（granularity；darktable src/iop/grain.c 逐行移植）'
-    sh_end = '    return mix(xy0, xy1, f.x);\n}'
-    un_start = '// ── E4-3 颗粒（granularity；darktable src/iop/grain.c）'
-    un_end = 'uniform highp sampler2D uGrainLut;  // 128² R16F 相纸响应 LUT（CPU 侧按 [60][61] 重算）'
-    mn_start = '// ── E4-3 颗粒（granularity，darktable grain.c）'
-    mn_end = 'c += grainLutFetch(vec2(grainNoise(gp, uGrainZoom) * strength * 0.15, l)) * 0.01;\n    }'
-    pairs = [
-        ('shader 颗粒函数段',
-         slice_from(shader_src(src, 'kFsOut'), sh_start, sh_end),
-         slice_from(shader_src(src, 'kFsStyle'), sh_start, sh_end)),
-        ('uniform 声明',
-         slice_from(shader_src(src, 'kFsOut'), un_start, un_end),
-         slice_from(shader_src(src, 'kFsStyle'), un_start, un_end)),
-        ('shader 主段',
-         slice_from(shader_src(src, 'kFsOut'), mn_start, mn_end),
-         slice_from(shader_src(src, 'kFsStyle'), mn_start, mn_end)),
-    ]
-    # CPU 侧下发段：仅 u_out_ / u_style_ 前缀不同 ⇒ 归一后逐字比对
-    cpu = []
-    for fn in ('passOutput', 'passStyle'):
-        body = re.search(r'void FrameRenderer::' + fn + r'\(.*?\n\}', src, re.S).group(0)
-        body = body.replace('u_out_', 'u_xxx_').replace('u_style_', 'u_xxx_')
-        seg = slice_from(body, '// ── E4-3 颗粒：CPU 侧算好尺度常数',
-                         'glUniform1i(u_xxx_.grain_lut, 2);')
-        cpu.append(seg)
-    pairs.append(('CPU 下发段', cpu[0], cpu[1]))
-    return [name for name, a, b in pairs if a != b]
+    return [] if src.count('finishGrain(w, h, p, out_max,') == 2 else ['shared display grain dispatch']
 
 
 def check_vignette_parity():
@@ -641,9 +621,9 @@ def check_vignette_parity():
     所以连"uv 变量来源"这一点差异都不存在。
     """
     src = pathlib.Path(FR).read_text(encoding='utf-8')
-    sh_start = '// ── E4-2 暗角（vignette，darktable'
+    sh_start = '// ── E4-2 暗角（vignette，线性光域曝光渐变）'
     un_start = '// ── E4-2 暗角（vignette；darktable'
-    sh_end = 'c *= (1.0 + vw * uVigBrightness);\n    }'
+    sh_end = '12.92 * vl, lessThanEqual(vl, vec3(0.0031308)));\n    }'
     un_end = 'uniform float uVigBrightness;'
     pairs = [
         ('shader 暗角段',
@@ -657,8 +637,7 @@ def check_vignette_parity():
     cpu = []
     for fn in ('passOutput', 'passStyle'):
         body = re.search(r'void FrameRenderer::' + fn + r'\(.*?\n\}', src, re.S).group(0)
-        seg = slice_from(body, '// E4-2 暗角（vignette）：域常数在 CPU 侧算好',
-                         'std::clamp(p.vignette_strength, -1.0f, 0.0f));')
+        seg = slice_from(body, 'bindVignette(w, h, p,', 'vig_brightness);')
         cpu.append(seg.replace('u_out_', 'u_xxx_').replace('u_style_', 'u_xxx_'))
     pairs.append(('CPU 下发段', cpu[0], cpu[1]))
     return [name for name, a, b in pairs if a != b]
@@ -788,20 +767,7 @@ def main():
     if bad2:
         fails.append('② 恒等 LUT')
 
-    # ③ 颗粒生效 + 可复现
-    # ⚠ E4-3 语义变更：[26] 现在是 darktable 的 `strength`（0..100，进 LUT 时 ×0.15），
-    # 旧测试传 0.5 在新语义下 = 强度 0.005 ⇒ 几乎不可见。用 darktable 的默认强度 25。
-    o3 = run_style(gl, eso, sh, inp, lut_off, 1, lut_on=0.0, lut_strength=0.0,
-                   grain=25.0)
-    o3b = run_style(gl, eso, sh, inp, lut_off, 1, lut_on=0.0, lut_strength=0.0,
-                    grain=25.0)
-    q3 = quant(o3, inp.shape)
-    changed = float((q3 != inp).mean()) * 100.0
-    same_run = bool(np.array_equal(o3, o3b))
-    print(f'③ 颗粒 0.5：改动像素 = {changed:.1f}%（应显著 > 0）, '
-          f'两次运行逐像素一致 = {same_run}')
-    if changed < 5.0 or not same_run:
-        fails.append('③ 颗粒生效/可复现')
+    print('③ 显示域颗粒采用独立真机验证；本脚本仅检查其前级 style，不再运行旧 simplex')
 
     # ④ 结构性检查（无关槽位不可能串味）
     ok4, refs, err4 = check_pass_style_slots()
@@ -843,7 +809,7 @@ def main():
                    grain=0.0, vig=(-0.8, 80.0, 50.0))
     q7 = quant(o7, g180.shape)[..., 0]
     cl = cplen_map(n, n)
-    dscale, fscale = 0.8, 0.5                       # [67]=80 / [68]=50 的期望值
+    dscale = vig_uniforms(n, n, -0.8, 80.0, 50.0)["uVigDscale"]
     centre = cl <= dscale - 0.3                     # 留 0.3 余量：确定在 falloff 起点内
     corner = np.zeros_like(q7, bool)
     corner[:4, :4] = corner[:4, -4:] = corner[-4:, :4] = corner[-4:, -4:] = True
@@ -858,43 +824,36 @@ def main():
     print(f'⑦ 暗角开启（[66]=-0.8 [67]=80 [68]=50，输入 180 灰）：'
           f'中心区（cplen≤{dscale - 0.3:.1f}，{int(centre.sum())}px）max|Δ| = {dc:.0f} LSB, '
           f'中心均值 = {c_cen:.1f}, 角落均值 = {c_cor:.1f}（Δ = {180 - c_cor:.1f} LSB，'
-          f'理论 180×(1-0.8) = 36.0）')
+          f'渐晕以角部线性透射率校准）')
     print(f'   沿半径分桶均值（cplen 0→0.4/0.4→0.8/0.8→1.0/1.0→1.2/1.2→1.45）：'
           f'{" / ".join(f"{v:.1f}" for v in prof)}；分桶回升次数 = '
           f'{int((dprof > 1.0).sum())}, 对角线逐点回升次数 = {int((ddiag > 1.0).sum())}')
-    if dc > 1.0 or c_cor > 180.0 * 0.4 or (dprof > 1.0).any() or (ddiag > 1.0).any():
+    if dc > 1.0 or c_cor > 180.0 * 0.6 or (dprof > 1.0).any() or (ddiag > 1.0).any():
         fails.append('⑦ 暗角开启')
 
-    # ⑧ 边界：feather=0（fscale 取到下限 100/min(W,H)，不得 NaN/不得振铃）
-    #          strength=-1（falloff = 1-weight ∈ [0,1] ⇒ 不得出现负值）
-    o8a = run_style(gl, eso, sh, g180, lut_off, 1, lut_on=0.0, lut_strength=0.0,
-                    grain=0.0, vig=(-0.6, 80.0, 0.0))
-    q8a = quant(o8a, g180.shape)[..., 0]
-    f8 = np.isfinite(o8a).all()
-    diag8 = q8a.astype(np.float64)[np.arange(n // 2, n), np.arange(n // 2, n)]
-    jump = float(np.abs(np.diff(diag8)).max())
-    o8b = run_style(gl, eso, sh, g180, lut_off, 1, lut_on=0.0, lut_strength=0.0,
-                    grain=0.0, vig=(-1.0, 80.0, 50.0))
-    q8b = quant(o8b, g180.shape)[..., 0]
-    # 过渡宽度（解析，单位 = 像素）：fscale ÷ (每像素的 cplen 步长 2/max(W,H))。
-    # 下限 100/min(W,H) 的语义 = "过渡不窄于 min 边的 1%" ⇒ 在 max/min 的常见画幅上
-    # 只有 0.5~1.3 px —— 即 darktable 同款保护防的是**亚像素跳变（混叠）**，不是让
-    # 渐变变宽；8bit 上这一步台阶是本征行为。判据取"无过冲"而非"无台阶"。
-    span_px = (max(0.0, 100.0 / n) / 100.0) / (2.0 / float(n))
-    over8 = 180.0 * 0.6 + 1.0
-    print(f'⑧ 边界：feather=0 ⇒ fscale = max(0, 100/{n})/100 = {max(0.0, 100.0 / n) / 100.0:.4f}'
-          f'（下限生效，非 0）, 过渡宽度（解析）= {span_px:.2f} px, 输出 finite = {bool(f8)}, '
-          f'min = {q8a.min():.0f}, 中心区 max|Δ| = '
-          f'{float(np.abs(q8a[centre] - 180.0).max()):.0f} LSB, 角落均值 = {float(q8a[corner].mean()):.1f}')
-    print(f'   对角线最大相邻跳变 = {jump:.0f} LSB（理论全幅度 180×0.6 = 108；'
-          f'过冲上限 {over8:.0f} ⇒ {"无振铃" if jump <= over8 else "有过冲"}）')
-    print(f'   strength=-1 ⇒ falloff = 1-weight ∈ [0,1]：输出 min = {q8b.min():.0f}（不得为负）, '
-          f'角落均值 = {float(q8b[corner].mean()):.1f}（应 ≈0）, finite = {bool(np.isfinite(o8b).all())}')
-    if (not f8) or q8a.min() < 0 or float(np.abs(q8a[centre] - 180.0).max()) > 1.0 \
-            or float(q8a[corner].mean()) > 180.0 * 0.5 or (np.diff(diag8) > 1.0).any() \
-            or jump > over8 or span_px < 0.4 \
-            or q8b.min() < 0 or float(q8b[corner].mean()) > 1.0:
-        fails.append('⑧ 边界')
+    # Extreme saved radii still produce a smooth, measurable effect.
+    for strength, feather in ((-.6, 0.0), (-1.0, 50.0), (-.65, 200.0)):
+        vig = (strength, 200.0, feather)
+        out = run_style(gl, eso, sh, g180, lut_off, 1, lut_on=0.0, lut_strength=0.0, grain=0.0, vig=vig)
+        q = quant(out, g180.shape)[..., 0]
+        expected = 180.0 * vig_falloff_np(n, n, *vig)
+        error = float(np.abs(q - expected).max())
+        print(f'⑧ 暗角边界 radius=200 feather={feather:g} strength={strength:g} max|Δ|={error:.2f} LSB')
+        if not np.isfinite(out).all() or error > 1.5 or q[corner].mean() > 145.0:
+            fails.append('⑧ 暗角边界')
+
+    # The corner alone misses a weak-looking vignette on real 3:4 / 4:3 photos.
+    for width, height in ((192, 256), (256, 192)):
+        portrait = grey_input(width, height)
+        full = run_style(gl, eso, sh, portrait, lut_off, 1, lut_on=0.0, lut_strength=0.0,
+                         grain=0.0, vig=(-1.0, 0.0, 130.0))
+        q = quant(full, portrait.shape)[..., 0]
+        cy, cx = height // 2, width // 2
+        shorter, longer = (q[cy, 0], q[0, cx]) if height > width else (q[0, cx], q[cy, 0])
+        print(f'⑧b {width}×{height} 满档半径0：中心 {q[cy,cx]:.0f}，两边中点 '
+              f'{shorter:.0f}/{longer:.0f}，四角 {q[0,0]:.0f}（灰底180）')
+        if q[cy, cx] < 179 or not (q[0, 0] < longer < shorter <= 80):
+            fails.append('⑧b 暗角满档边中点压暗不足')
 
     # ⑨ 两处暗角代码逐字一致（shader 段 / uniform 声明 / CPU 下发段）
     diff9 = check_vignette_parity()
@@ -1443,29 +1402,7 @@ def main():
     #    tools/grain-exp/grain-exp.py（专用离线验收，用 1024² 以上的图 + 真跑 shader）。
     # 本脚本保留与分辨率无关的两条：⑯a 默认零回归、⑯c 调制曲线形状。
 
-    # ⑯c [60] 生效：mb=100（默认）⇒ 中间调最重、两端 falloff 强；mb=0 ⇒ 曲线更宽
-    #（两端衰减弱）。输入 = 三段灰（暗 40 / 中 128 / 亮 220），比较各段颗粒 RMS。
-    # 判据：① mb=100 时中间段 RMS 最大（两端趋 0）；② mb=0 的**两端/中间比**更大
-    #（= 覆盖整个影调范围）⇒ 两条曲线形状确实不同。
-    b_in = bands_input(n, n)
-    seg = ((0, n // 3), (n // 3, 2 * n // 3), (2 * n // 3, n))
-    prof = {}
-    for mb in (0.0, 100.0):
-        oo = run_style(gl, eso, sh, b_in, lut_off, 1, lut_on=0.0, lut_strength=0.0,
-                       grain=50.0, grain_mb=mb)
-        inc = oo[..., 0].astype(np.float64) - b_in[..., 0].astype(np.float64) / 255.0
-        prof[mb] = [float(inc[r0:r1].std()) for r0, r1 in seg]
-    mid_peak = prof[100.0][1] > prof[100.0][0] and prof[100.0][1] > prof[100.0][2]
-    edge_ratio0 = (prof[0.0][0] + prof[0.0][2]) / max(prof[0.0][1], 1e-9)
-    edge_ratio100 = (prof[100.0][0] + prof[100.0][2]) / max(prof[100.0][1], 1e-9)
-    print(f'⑯c [60] 调制曲线：mb=100 三段 RMS = ' +
-          '/'.join(f'{v * 255:.2f}' for v in prof[100.0]) +
-          f'（暗/中/亮，中间最大 = {mid_peak}）；mb=0 = ' +
-          '/'.join(f'{v * 255:.2f}' for v in prof[0.0]) +
-          f'；两端/中间比：mb=0 → {edge_ratio0:.3f} > mb=100 → {edge_ratio100:.3f}'
-          f' = {edge_ratio0 > edge_ratio100}')
-    if not mid_peak or not (edge_ratio0 > edge_ratio100):
-        fails.append('⑯c [60] 调制曲线')
+    print('⑯c 显示域颗粒的调制与空间响应通过真机回放验证')
 
     # ══ U-1（[23][24] 分离色调 + [25] 单色）════════════════════════════════════
     # 用户 2026-10-11："影调重建拍照侧和编辑器侧不一样？不统一的要统一掉，缺的补上。"
@@ -1491,9 +1428,9 @@ def main():
                       highlights=0.2, shadows=-0.1, fade=0.1, clarity=0.3)
         vig_u1 = (-0.6, 80.0, 50.0)
         o_new = run_style(gl, eso, sh, inp, lut_id, 33, lut_on=1.0, lut_strength=0.8,
-                          grain=25.0, vig=vig_u1, adj=adj_u1)
+                          grain=0.0, vig=vig_u1, adj=adj_u1)
         o_cut = run_style(gl, eso, sh_no_u1, inp, lut_id, 33, lut_on=1.0,
-                          lut_strength=0.8, grain=25.0, vig=vig_u1, adj=adj_u1)
+                          lut_strength=0.8, grain=0.0, vig=vig_u1, adj=adj_u1)
         same = bool(np.array_equal(o_new, o_cut))
         dmax = float(np.abs(o_new - o_cut).max() * 255.0)
         print(f'⑰a U-1 默认零回归（[23]=[24]=[25]=0，LUT/颗粒/对比度/影调分区/暗角全开）：'

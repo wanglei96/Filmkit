@@ -17,6 +17,7 @@ add_library(filmengine SHARED
         src/log/Logger.cpp
         src/log/GpuTimer.cpp
         src/pipeline/Pipeline.cpp
+        src/film/digital/Profile.cpp
         src/film/EngineRegistry.cpp
         src/film/SigmoidParams.cpp
         src/film/spektrafilm/Development.cpp
@@ -71,6 +72,8 @@ if(ANDROID_ABI STREQUAL "arm64-v8a")
     set_property(SOURCE src/film/spektrafilm/FilmExposure.cpp src/film/spektrafilm/PrintScan.cpp
         APPEND PROPERTY COMPILE_DEFINITIONS FILMKIT_SPEKTRAFILM_ARM_LOG10)
 endif()
+
+set_property(SOURCE src/film/digital/Profile.cpp APPEND PROPERTY COMPILE_OPTIONS -ffp-contract=off)
 
 # Match the FP64 oracle's operation order without changing unrelated pipelines.
 set_property(SOURCE

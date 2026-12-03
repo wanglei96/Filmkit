@@ -6,10 +6,26 @@
 #include "OutputGamut.h"
 #include "PrintScan.h"
 
+#include <cstdint>
 #include <memory>
+#include <optional>
 #include <utility>
 
 namespace filmkit::spektrafilm {
+
+// A calibrated SDR rendering intent: D65 CIELAB or an encoded sRGB D65 LUT.
+struct ScanLook {
+    std::array<double, 12> hueTurn{};
+    std::array<double, 12> logChromaRatio{};
+    std::array<double, 9> toneInput{}, toneOutput{};
+    std::array<double, 9> toneSlope{};
+    std::uint32_t lutSide = 0;
+    std::vector<Triplet> lut;  // R slowest, B fastest, then RGB output channels.
+
+    bool prepare();
+    double lightness(double input) const;
+    Triplet apply(Triplet encodedRgb) const;
+};
 
 // Prepared spectral recipe; direct scans omit printing, not film development.
 struct NegativeRenderParams {
@@ -42,6 +58,7 @@ struct NegativeRenderParams {
     double scanLensBlur = 0.0;
     double unsharpSigma = 0.0;
     double unsharpAmount = 0.0;
+    std::optional<ScanLook> scanLook;
     bool vulkanReadback = false;  // Shutter-frozen opt-in, not a recipe parameter.
 
     explicit NegativeRenderParams(DensityCurve curve) : paperCurve(std::move(curve)) {}

@@ -107,8 +107,8 @@ class CameraPresetsTest {
         assertEquals(0.45, p[64], 0.0)
         assertEquals(0.40, p[65], 0.0)
         assertEquals(0.0, p[66], 0.0)
-        assertEquals(80.0, p[67], 0.0)
-        assertEquals(50.0, p[68], 0.0)
+        assertEquals(0.0, p[67], 0.0)
+        assertEquals(130.0, p[68], 0.0)
         // [69..77] 层间效应增益 = 1.0（恒等；0 在这里是"全黑"，是 X300 那类事故的同型坑）
         for (i in 69..77) assertEquals("slot[$i]", 1.0, p[i], 0.0)
         // [78..87] E2-2：清晰度必须为 0（= 整段跳过）；局部调整（E2-6 才实现）的
